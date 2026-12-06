@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Password Automation</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l7 3v6c0 5-3.5 9-7 11-3.5-2-7-6-7-11V5l7-3z"/><circle cx="12" cy="10" r="2.2"/><path d="M12 12.2V16"/></svg>
+    </div>
+    <div>
+      <h1>Service Account Password Automation</h1>
+      <p class="sub">Account Maintenance list &rarr; ServiceNow IAM requests &rarr; list updated &middot; <span id="team-name">App Support</span></p>
+    </div>
+  </div>
+  <div class="clock">
+    <span class="pill" id="mode-pill">DEMO</span>
+    <div class="date-block">
+      <span class="label" id="date-label">Simulated date</span>
+      <span class="date" id="today">&mdash;</span>
+      <span class="label" id="day-count"></span>
+    </div>
+    <div class="status" id="status"><span class="dot"></span><span id="status-text">Connecting&hellip;</span></div>
+  </div>
+</header>
+
+<main>
+  <section class="controls" id="controls">
+    <div class="group" id="demo-controls">
+      <button class="primary" id="btn-play">Start automation</button>
+      <button id="btn-step" title="Advance the simulated clock one day and run a cycle">Advance 1 day</button>
+      <div class="segmented" role="group" aria-label="Speed">
+        <button data-speed="2">Fast</button><button data-speed="4">Normal</button><button data-speed="8">Slow</button>
+      </div>
+    </div>
+    <div class="group">
+      <button id="btn-run" title="Run a full cycle now: sync IAM, raise due tickets">Run cycle now</button>
+      <a class="button" href="/servicenow/" target="_blank" rel="noopener">Open ServiceNow &#8599;</a>
+      <button class="ghost" id="btn-reset">Reset demo</button>
+    </div>
+    <p class="hint" id="hint"></p>
+  </section>
+
+  <div class="banner" id="banner" hidden></div>
+
+  <section class="kpis" id="kpis"></section>
+
+  <section class="card pipeline-card">
+    <div class="card-head"><h2>How it works</h2><span class="muted" id="pipeline-note">Every run, end to end, without anyone touching it</span></div>
+    <ol class="pipeline" id="pipeline"></ol>
+  </section>
+
+  <div class="grid two">
+    <section class="card">
+      <div class="card-head">
+        <h2>Account Maintenance list</h2>
+        <div class="chips" id="filters">
+          <button data-filter="all" class="on">All</button>
+          <button data-filter="action">In progress</button>
+          <button data-filter="healthy">Healthy</button>
+          <button data-filter="ignored">Not ours / ignored</button>
+        </div>
+      </div>
+      <div class="table-wrap"><table class="accounts">
+        <thead><tr><th>Account</th><th>Application</th><th>Owner</th><th>Expires</th><th class="days-col">Days left</th><th>Status</th></tr></thead>
+        <tbody id="accounts"></tbody>
+      </table></div>
+    </section>
+
+    <section class="card feed-card">
+      <div class="card-head"><h2>Live activity</h2><span class="muted" id="event-count"></span></div>
+      <ul class="feed" id="events"></ul>
+    </section>
+  </div>
+
+  <div class="grid two">
+    <section class="card">
+      <div class="card-head"><h2>IAM requests in ServiceNow</h2><span class="muted">Catalog item: <span id="catalog"></span></span></div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>RITM</th><th>Request</th><th>Accounts</th><th>Raised</th><th>Due</th><th>State</th></tr></thead>
+        <tbody id="tickets"></tbody>
+      </table></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head"><h2>Expiry outlook</h2><span class="muted">team accounts, next 45 days</span></div>
+      <div class="outlook" id="outlook"></div>
+      <div class="card-head sub-head"><h2>Notifications sent</h2><span class="muted" id="notif-to"></span></div>
+      <ul class="notifs" id="notifications"></ul>
+    </section>
+  </div>
+
+  <div class="grid two">
+    <section class="card">
+      <div class="card-head"><h2>Run history</h2><span class="muted">every run is recorded</span></div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Day</th><th>Trigger</th><th>Raised</th><th>IAM completed</th><th>Failed</th><th>Result</th></tr></thead>
+        <tbody id="runs"></tbody>
+      </table></div>
+    </section>
+    <section class="card">
+      <div class="card-head"><h2>Rules in effect</h2><span class="muted">config/password_expiry.yaml</span></div>
+      <dl class="rules" id="rules"></dl>
+    </section>
+  </div>
+</main>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

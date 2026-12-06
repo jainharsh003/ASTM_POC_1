@@ -1,0 +1,19 @@
+{% if days_to_expiry < 0 %}
+URGENT: these accounts EXPIRED on {{ expiry_display }}. Please reset as soon as possible.
+
+{% elif catch_up %}
+URGENT: these accounts expire in {{ days_to_expiry }} day(s). This request was raised later than the usual {{ lead_days }}-day notice.
+
+{% endif %}
+Please update the password for the following service accounts as they will be expiring on {{ expiry_display }}:
+
+{% for account in accounts %}
+{{ loop.index }}. {{ account.account_name }}{% if account.email %} ({{ account.email }}){% endif %}
+
+{% endfor %}
+
+{{ timing_note }}
+{% if previous_tickets %}
+
+Previous reset request(s): {{ previous_tickets | join(", ") }}
+{% endif %}

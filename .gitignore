@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+
+# Local secrets and environment
+.env
+
+# Salesforce CLI local org config
+.sf/
+.sfdx/
+
+# Runtime state and outputs (generated locally)
+data/*.db
+data/mock_servicenow.json
+data/demo/
+outputs/
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
