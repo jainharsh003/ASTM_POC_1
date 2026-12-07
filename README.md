@@ -10,8 +10,6 @@ directory export ─► validate ─► OU / disabled / never-expires ─► 90-
      ─► run log + CSV/HTML report (every account listed, expired highlighted, no-owner flagged, warnings)
 ```
 
-Design note: [docs/DESIGN.md](docs/DESIGN.md). Test evidence (actual vs expected, multiple runs, volume): [docs/TEST_EVIDENCE.md](docs/TEST_EVIDENCE.md).
-
 ## Setup (once)
 
 Needs Python 3.12 and [uv](https://docs.astral.sh/uv/).
@@ -86,7 +84,7 @@ Data-quality cases included by default: missing date, invalid date format, dupli
 
 ```powershell
 uv run pytest                              # unit + scenario + volume tests
-uv run python scripts/run_scenarios.py     # regenerates docs/TEST_EVIDENCE.md (33 checks)
+uv run python scripts/run_scenarios.py     # runs the 33 scenario evidence checks
 ```
 
 ## Configuration
@@ -132,6 +130,5 @@ mock_servicenow/      mock ticketing system (Table API subset, IAM numbers, seed
 synthetic_data/       scenario accounts + expected results, data-quality rows, random generator, test harness
 control_center/       scheduler + dashboard (demo clock, simulated IAM)
 scripts/              generate_accounts.py, run_scenarios.py, Windows task install
-docs/                 DESIGN.md, TEST_EVIDENCE.md
 tests/                pytest suite
 ```
