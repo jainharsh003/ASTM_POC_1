@@ -1,131 +1,137 @@
-# ASTM_POC_1: Service-account password automation
+# ASTM_POC_1: Service account password expiry automation
 
-Service accounts on the **Account Maintenance** list expire every 90 days. Today a person has to
-notice the SharePoint alert, collect the affected accounts and raise a ServiceNow request to IAM by
-hand. When that alert was missed, an account came within a day of expiring.
+A daily job that finds service accounts whose passwords expire within **14 days** (expired ones included) and raises **exactly one** correctly filled password-reset ticket per account to the **IAM-Operations** queue. It also notifies the owner and writes a run log plus a CSV/HTML summary report.
 
-This project runs the whole cycle **unattended, end to end**:
+Built to the brief *Service Account Password Expiry POC*. Everything runs locally on **synthetic data and mock systems**: made-up names, `example.com` / `example.local` only, dummy credentials. No real passwords are reset (out of scope).
 
 ```
- Account Maintenance list ──► filter: team's active accounts only ──► 5 days before expiry?
-        ▲                                                                   │
-        │                                                                   ▼
- list updated: Last Reset,                                  one ServiceNow request per group
- next expiry, "Last reset: RITM…"                           (catalog item, IAM group, due date,
-        ▲                                                    fixed template, timing note)
-        │                                                                   │
- automation sees RITM "Closed Complete" ◄── IAM resets the passwords ◄──────┘
+directory export ─► validate ─► OU / disabled / never-expires ─► 90-day expiry, ≤14 days? ─► P1-P4
+     ─► duplicate check (correlation ID <account>_<expiry> vs OPEN tickets) ─► create IAM ticket ─► email owner
+     ─► run log + CSV/HTML report (every account listed, expired highlighted, no-owner flagged, warnings)
 ```
 
-Every action is recorded (run history, activity log) and the team is notified when a ticket
-is raised, completed or fails.
+Design note: [docs/DESIGN.md](docs/DESIGN.md). Test evidence (actual vs expected, multiple runs, volume): [docs/TEST_EVIDENCE.md](docs/TEST_EVIDENCE.md).
 
-## Start it: one command
+## Setup (once)
+
+Needs Python 3.12 and [uv](https://docs.astral.sh/uv/).
 
 ```powershell
-uv sync --all-extras          # first time only
+uv sync --all-extras
+uv run python scripts/generate_accounts.py      # data/accounts.csv (10 scenario accounts + 5 data-quality rows)
+                                                # data/mock_existing_tickets.json (IAM0001001 open, IAM0000950 closed)
+```
+
+## Demo (for presenting)
+
+```powershell
 uv run python -m control_center
 ```
 
-A browser opens at **http://127.0.0.1:8765/**. One process starts everything:
+This opens **http://127.0.0.1:8765/**: a dashboard with a simulated clock starting at the brief's run date **2026-12-07**, the mock ticketing system at `/servicenow/`, and every run report at `/reports/`. Demo data lives in `data/demo/` and `outputs/demo/`, and is reset on each start.
 
-| Part | What it does |
-|---|---|
-| **Scheduler** | Runs the automation cycle by itself, with no one at the keyboard |
-| **Automation engine** | Sync IAM-completed tickets → update the list → raise due tickets → notify |
-| **Dashboard** | Live view: accounts, tickets, activity, notifications, run history, rules in effect |
-| **ServiceNow stand-in** | http://127.0.0.1:8765/servicenow/: receives the requests; "Close as IAM" button |
+Suggested walkthrough (you play the IAM engineer; nothing is resolved automatically):
 
-### Demo mode (default): for presenting
+1. **Run next day** (day 1, 2026-12-07). The section 3.3 results appear:
+   - 5 tickets: P4 svc_crm_sync; P4 svc_monitoring with no owner, routed to `IAM-ServiceAccounts-Unassigned` and flagged; P3 svc_backup_agent; P2 svc_sql_reporting; P1 svc_ftp_transfer, expired and highlighted.
+   - svc_hr_interface is skipped because IAM0001001 is open. The closed IAM0000950 does not block svc_backup_agent.
+   - svc_old_portal (disabled) and svc_legacy_app (never expires) are listed with no ticket.
+   - 5 data-quality warnings are logged and the run continues.
+2. Click a **ticket number** (for example IAM0001006) to open it in the **IAM portal**. It shows every detail: the ticket fields, the service account (domain, application, server, OU, password last set, expiry, days left, owner), the full description and the activity history.
+3. In the portal: **Start work**, then **Request password reset**. This is simulated: no password is generated or shown, and it updates `password_last_set` in the demo export. Then **Resolve ticket** with resolution notes.
+4. Back on the dashboard, **Run next day**:
+   - The reset account is now outside the window, so it gets no new ticket.
+   - Tickets you haven't worked are skipped as duplicates.
+   - A ticket resolved *without* a reset is raised again (closed tickets don't block).
+5. Keep stepping days. svc_payroll_batch enters the window on 2026-12-13 and gets its P4 ticket.
 
-A simulated clock advances **one day per tick** (Fast 2s / Normal 4s / Slow 8s per day), so weeks
-of operation play out in about a minute. Every start resets to a fresh sample list under `data/demo/`.
-Real data is never touched.
+Options: `--auto-iam` (IAM resets and resolves automatically, hands-free), `--speed 2` (seconds per simulated day), `--random 300` (add random accounts for volume), `--start-date`, `--keep-data`.
 
-Suggested walkthrough (about 3 minutes):
+## Command line (the job itself)
 
-1. **Show the list and the rules.** 20 rows, 16 owned by the team, other teams' `SQL_SVR_*` accounts ignored.
-2. **Press "Start automation".**
-   - **Day 0:** `svc_batch_sched01` expires in 2 days and its alert was "missed". The automation raises a **catch-up** ticket immediately. This is the near-miss that started the project.
-   - **~Day 2:** a simulated IAM engineer closes the ticket. The automation detects it and **updates the list by itself** (new Last Reset, next expiry in ~90 days).
-   - **~Day 4/5:** the **10 KANA accounts** reach T−5 and go out as **one** ticket with the 4–6 AM weekday note, plus a separate SSIS ticket. When T−5 falls on a weekend, the ticket goes out the Friday before.
-3. **Open ServiceNow** to show the real request: description, timing note, due date, previous RITM.
-4. **Point at the KPIs:** *Expired accounts 0*, passwords reset, manual work avoided.
-5. Optional: pause, raise a ticket, and press **Close as IAM** yourself in ServiceNow. The next tick picks it up.
-
-Options: `--speed 2`, `--start-date 2026-11-23`, `--keep-data`, `--port 8800`, `--no-browser`.
-
-### Live mode: real operation
+Start the mock ticketing system in one terminal:
 
 ```powershell
-uv run python -m control_center --mode live
+uv run python -m mock_servicenow                 # IAM portal: http://127.0.0.1:8765/servicenow/
 ```
 
-Live mode uses the real date. It runs a cycle **at startup**, to catch up after downtime, and then **every day** at
-`PWEXP_SCHEDULE_HOUR:PWEXP_SCHEDULE_MINUTE` (default 07:00 America/New_York). It uses `data/account_maintenance.xlsx`
-and `data/password_expiry.db`.
-
-To run it **permanently in the background** (starts at logon, restarts if it stops, no console window):
+Then in another:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\automation\install_tasks.ps1 -StartNow
-powershell -ExecutionPolicy Bypass -File scripts\automation\uninstall_tasks.ps1   # remove
+uv run python -m password_expiry run                         # run date from config (2026-12-07)
+uv run python -m password_expiry run --run-date 2026-12-10   # any date
+uv run python -m password_expiry run --dry-run               # evaluate + report, create nothing
+uv run python -m password_expiry simulate --days 7           # consecutive daily runs from the run date
+uv run python -m password_expiry history                     # tickets created so far
+uv run python -m password_expiry schedule --run-now          # daily scheduler in the foreground
 ```
 
-## Business rules implemented
+Outputs:
 
-| Requirement | Implementation |
-|---|---|
-| Ticket ~5 days before expiry | `expiry − 5 days`; weekend → previous Friday; holidays configurable. Missed days are caught up and marked URGENT. |
-| Only our team's accounts | The Owner must be a team member, **and** the account must not match an exclusion pattern (`SQL_SVR_*`) |
-| Accounts expiring together → one ticket | Grouped by expiry date + application (10 KANA accounts → 1 RITM) |
-| Different timing notes | Per application: the weekday 4–6 AM EST window (KANA) or "any time" |
-| Fixed template | [ticket_description.j2](password_expiry/templates/ticket_description.j2): accounts (username + email), expiry date, timing note, previous RITM |
-| Ticket fields | Catalog item *New, or Modify Domain Accounts* · group *Identity & Access Management* · Opened by Jinky Merenciano · Requested for Tiwari Ravikant · Location WAH · Client/LOB · **due date = expiry** |
-| No duplicates | Ticket log per account + expiry date; restart-safe |
-| Close the loop | Polls RITM state; *Closed Complete* → writes Last Reset / next expiry / `Last reset: RITM…` back to the list; closed without completion → "action needed" alert |
-| Resilience | ServiceNow down → failure recorded, team notified, retried next run. List locked → write-back retried. Bad rows are reported, not crashed on. |
+- `outputs/logs/password_expiry.log`: the run log.
+- `outputs/reports/run-<date>-<time>.csv|.html`: the summary report.
+- `outputs/mailbox/<ticket>_<account>.eml`: owner notifications. Set `notifications.smtp_host` to send through MailHog/SMTP instead.
 
-Configuration: [config/password_expiry.yaml](config/password_expiry.yaml) (team, exclusions, lead days, profiles,
-timing notes, recipients) and `.env` (see [.env.example](.env.example)).
-
-## Command line (also available)
+## Test data
 
 ```powershell
-uv run python -m password_expiry preview --as-of 2026-11-24   # what would be raised
-uv run python -m password_expiry run                          # one full cycle now
-uv run python -m password_expiry history                      # ticket log
-uv run pytest                                                 # 58 tests
+uv run python scripts/generate_accounts.py --no-data-quality      # only the 10 scenario accounts (brief 3.3)
+uv run python scripts/generate_accounts.py --random 300           # + 300 random accounts (volume)
+uv run python scripts/generate_accounts.py --random 500 --only-random --out data/accounts_500.csv
 ```
 
-## Project layout
+Data-quality cases included by default: missing date, invalid date format, duplicate `account_name`, invalid owner email, and an account outside the service-account OU.
 
-```
-password_expiry/        core package (this is what merges into the main project)
-  rules.py              business rules: pure functions
-  engine.py             closed-loop cycle: sync IAM → write back → raise → record → notify
-  service.py            read → evaluate → de-duplicate → group → submit
-  adapters/             Excel list (SharePoint stand-in, read + write-back), ServiceNow REST client
-  store.py              ticket log, runs, events, notifications (tables pwexp_*)
-  templating.py, templates/   ticket text
-control_center/         scheduler + dashboard + demo clock (python -m control_center)
-mock_servicenow/        ServiceNow stand-in (Service Catalog + Table API subset)
-scripts/automation/     Windows Task Scheduler install/uninstall
-tests/                  58 tests
+## Tests and evidence
+
+```powershell
+uv run pytest                              # unit + scenario + volume tests
+uv run python scripts/run_scenarios.py     # regenerates docs/TEST_EVIDENCE.md (33 checks)
 ```
 
-## Going to production
+## Configuration
 
-| Step | Change |
-|---|---|
-| Real ServiceNow (free PDI first: developer.servicenow.com) | `--external-servicenow` plus `PWEXP_SNOW_BASE_URL`, credentials, `PWEXP_SNOW_CATALOG_ITEM_SYS_ID`; match `servicenow_variables` to the catalog item. Reference fields such as *Requested for* usually need sys_ids. |
-| Real SharePoint list | Implement `fetch_rows` / `record_resets` with Microsoft Graph (`/sites/{site}/lists/{list}/items`), using an Azure app registration |
-| Notifications | `PWEXP_NOTIFY_WEBHOOK_URL` (Teams), or an SMTP/Graph mail notifier |
-| Merge into the main project | Call `AutomationEngine(build_service()).cycle(today)` from its scheduler; add the `pwexp_*` tables via Alembic |
+`config/password_expiry.yaml` holds everything the brief lists:
 
-## Open points to confirm
+- threshold (14) and max password age (90)
+- priority bands and the service-account OU
+- run date (`null` = today)
+- ticketing endpoint, table, field names and dummy credentials
+- assignment and default groups, category, short-description template and footer
+- notification sender and mailbox
 
-- Other App Support owners to add to `team.members`.
-- Requested for on SSIS/general tickets (currently Tiwari Ravikant).
-- The real email domain for account emails (currently `corp.example.com`).
-- Due time on the expiry day (currently 00:00).
+Environment overrides use the `PWEXP_` prefix (see `.env.example`). Real credentials only ever go there, never in the repo.
+
+## Run unattended on Windows
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\automation\install_tasks.ps1    # starts at logon, live mode
+powershell -ExecutionPolicy Bypass -File scripts\automation\uninstall_tasks.ps1
+```
+
+Live mode runs once at startup and then daily at `PWEXP_SCHEDULE_HOUR:PWEXP_SCHEDULE_MINUTE`. Set `run.run_date: null` so it uses the real date.
+
+## Merging into the main project
+
+The `password_expiry` package has no web dependency. The host project calls:
+
+```python
+from password_expiry import build_job, resolve_run_date
+
+job = build_job()                         # or build_job(source=..., gateway=..., mailer=..., store=...)
+report = job.run(resolve_run_date(job.config))
+```
+
+Bring `password_expiry/`, `config/password_expiry.yaml` and the `pwexp_*` tables (via a migration). `mock_servicenow/`, `synthetic_data/` and `control_center/` are POC/demo tooling.
+
+## Layout
+
+```
+password_expiry/      job, rules, parsing, ticket template, adapters (CSV/JSON source, ServiceNow Table API), store, reports
+mock_servicenow/      mock ticketing system (Table API subset, IAM numbers, seeded tickets)
+synthetic_data/       scenario accounts + expected results, data-quality rows, random generator, test harness
+control_center/       scheduler + dashboard (demo clock, simulated IAM)
+scripts/              generate_accounts.py, run_scenarios.py, Windows task install
+docs/                 DESIGN.md, TEST_EVIDENCE.md
+tests/                pytest suite
+```

@@ -1,137 +1,106 @@
-"""Turn raw list rows into Account objects. Tolerant of the messy formats SharePoint exports produce."""
+"""Validate raw directory records. Data-quality problems become findings, never crashes."""
 
 from __future__ import annotations
 
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from typing import Any
 
-from .config import ColumnMap
-from .models import Account, SourceRow
+from .models import ServiceAccount, SourceRow
 
-_DATE_FORMATS = ("%m/%d/%Y", "%Y-%m-%d", "%m/%d/%y", "%d-%b-%Y", "%d %b %Y", "%b %d, %Y")
-
-_RITM_RE = re.compile(r"\bRITM\d{5,}\b", re.IGNORECASE)
-_URL_RE = re.compile(r"https?://[^\s|;,]+", re.IGNORECASE)
-_POC_RE = re.compile(r"\bPOC\s*[:\-]\s*([^|;\n]+)", re.IGNORECASE)
-_APP_RE = re.compile(r"\b(?:Application|App|Purpose)\s*[:\-]\s*([^|;\n]+)", re.IGNORECASE)
-_LABELLED_SEGMENT_RE = re.compile(r"^\s*(?:doc|link|last reset|poc)\b", re.IGNORECASE)
-_OWNER_SPLIT_RE = re.compile(r"[;\n]+")
+_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+_TRUE = {"true", "yes", "y", "1"}
+_FALSE = {"false", "no", "n", "0"}
 
 
-class RowParseError(ValueError):
+class RowError(ValueError):
+    """The record cannot be used at all (reported as a data error)."""
+
     def __init__(self, message: str, account_name: str | None = None) -> None:
         super().__init__(message)
         self.account_name = account_name
 
 
-def _clean(value: Any) -> str:
-    if value is None:
-        return ""
-    return str(value).strip()
+def _text(value: Any) -> str:
+    return "" if value is None else str(value).strip()
 
 
-def parse_date(value: Any) -> date | None:
-    if value is None or value == "":
+def parse_bool(value: Any, *, default: bool) -> bool:
+    if value is None or _text(value) == "":
+        return default
+    if isinstance(value, bool):
+        return value
+    text = _text(value).casefold()
+    if text in _TRUE:
+        return True
+    if text in _FALSE:
+        return False
+    raise ValueError(f"not a boolean: {value!r}")
+
+
+def parse_iso_date(value: Any) -> date | None:
+    """Dates must be ISO 8601 (YYYY-MM-DD). Anything else is an invalid date format."""
+    if value is None or _text(value) == "":
         return None
     if isinstance(value, datetime):
         return value.date()
     if isinstance(value, date):
         return value
-    text = _clean(value)
-    # SharePoint exports sometimes include a time component: "11/29/2026 12:00 AM"
-    text = text.split(" ")[0] if re.match(r"^\d{1,2}/\d{1,2}/\d{2,4}\s", text) else text
-    for fmt in _DATE_FORMATS:
-        try:
-            return datetime.strptime(text, fmt).date()
-        except ValueError:
-            continue
-    raise ValueError(f"unrecognised date: {value!r}")
+    text = _text(value)
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        raise ValueError(f"invalid date format {text!r} (expected YYYY-MM-DD)")
+    try:
+        return date.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError(f"invalid date {text!r}") from exc
 
 
-def parse_policy_days(value: Any) -> int | None:
-    if value is None or value == "":
-        return None
-    if isinstance(value, (int, float)):
-        return int(value)
-    match = re.search(r"\d+", str(value))
-    return int(match.group()) if match else None
+def is_valid_email(value: str) -> bool:
+    return bool(_EMAIL_RE.fullmatch(value))
 
 
-def split_owners(value: Any) -> list[str]:
-    """Owner is a multi-person field. Exports separate people with ';' or new lines."""
-    text = _clean(value)
-    if not text:
-        return []
-    owners = [part.strip() for part in _OWNER_SPLIT_RE.split(text)]
-    return [o for o in owners if o]
-
-
-def parse_description(text: str) -> dict[str, str | None]:
-    """Pull doc link, last ticket, POC and application out of the free-text Description."""
-    tickets = _RITM_RE.findall(text)
-    url = _URL_RE.search(text)
-    poc = _POC_RE.search(text)
-    app = _APP_RE.search(text)
-
-    application = app.group(1).strip() if app else None
-    if application is None:
-        # Unlabelled purpose, e.g. "ETL and Reporting Processes (SSIS)": take the first
-        # segment that is not a link, ticket reference or POC.
-        for segment in re.split(r"[|\n]", text):
-            segment = segment.strip()
-            if (
-                segment
-                and not _URL_RE.search(segment)
-                and not _RITM_RE.search(segment)
-                and not _LABELLED_SEGMENT_RE.match(segment)
-            ):
-                application = segment
-                break
-
-    return {
-        "last_ticket": tickets[-1].upper() if tickets else None,
-        "doc_link": url.group(0) if url else None,
-        "poc": poc.group(1).strip() if poc else None,
-        "application": application,
-    }
-
-
-def parse_row(row: SourceRow, columns: ColumnMap) -> Account:
-    values = {str(k).strip().casefold(): v for k, v in row.values.items() if k is not None}
-
-    def get(column: str) -> Any:
-        return values.get(column.strip().casefold())
-
-    name = _clean(get(columns.account_name))
+def parse_record(row: SourceRow) -> ServiceAccount:
+    v = {str(k).strip().casefold(): val for k, val in row.values.items() if k is not None}
+    name = _text(v.get("account_name"))
     if not name:
-        raise RowParseError(f"row {row.row_id}: missing account name")
+        raise RowError(f"row {row.row_id}: missing account_name")
 
     try:
-        last_reset = parse_date(get(columns.last_reset))
-        expiration = parse_date(get(columns.expiration_date))
+        enabled = parse_bool(v.get("enabled"), default=True)
+        never_expires = parse_bool(v.get("password_never_expires"), default=False)
     except ValueError as exc:
-        raise RowParseError(f"row {row.row_id}: {exc}", account_name=name) from exc
+        raise RowError(f"row {row.row_id}: {exc}", name) from exc
 
-    policy_days = parse_policy_days(get(columns.policy))
-    if expiration is None and last_reset is not None and policy_days:
-        expiration = last_reset + timedelta(days=policy_days)
-    if expiration is None:
-        raise RowParseError(
-            f"row {row.row_id}: no Expiration Date and cannot derive it from Last Reset + policy",
-            account_name=name,
-        )
+    date_issue = None
+    try:
+        last_set = parse_iso_date(v.get("password_last_set"))
+        if last_set is None:
+            date_issue = "missing password_last_set"
+    except ValueError as exc:
+        last_set, date_issue = None, str(exc)
 
-    description = _clean(get(columns.description))
-    return Account(
+    owner_name = _text(v.get("owner_name")) or None
+    raw_email = _text(v.get("owner_email"))
+    owner_email, invalid_email = None, None
+    if raw_email:
+        if is_valid_email(raw_email):
+            owner_email = raw_email
+        else:
+            invalid_email = raw_email
+
+    return ServiceAccount(
         row_id=row.row_id,
         account_name=name,
-        domain=_clean(get(columns.domain)),
-        status=_clean(get(columns.status)),
-        last_reset=last_reset,
-        policy_days=policy_days,
-        expiration_date=expiration,
-        owners=split_owners(get(columns.owner)),
-        description=description,
-        **parse_description(description),
+        domain=_text(v.get("domain")),
+        ou=_text(v.get("ou")),
+        description=_text(v.get("description")),
+        application=_text(v.get("application")),
+        server=_text(v.get("server")),
+        owner_name=owner_name,
+        owner_email=owner_email,
+        password_last_set=last_set,
+        password_never_expires=never_expires,
+        enabled=enabled,
+        date_issue=date_issue,
+        invalid_owner_email=invalid_email,
     )

@@ -1,53 +1,43 @@
-"""Interfaces to the outside world. Swap implementations without touching the rules.
+"""Pluggable interfaces. Real systems are connected by adding an adapter and changing config.
 
-Local POC:  ExcelAccountSource      + ServiceNowCatalogGateway -> mock ServiceNow
-Production: SharePoint (Graph) source + ServiceNowCatalogGateway -> real instance
+  DirectorySource: file (CSV/JSON) now; LDAP / Active Directory later
+  TicketGateway:   ServiceNow Table API (mock now; a PDI or production instance later)
+  Mailer:          mock mailbox files / MailHog now; corporate SMTP later
 """
 
 from __future__ import annotations
 
 from typing import Protocol, runtime_checkable
 
-from .models import ResetRecord, RunReport, SourceRow, TicketRequest, TicketResult, TicketState
+from .models import Notification, SourceRow, TicketRecord, TicketRequest, TicketResult
 
 
-class TicketSubmissionError(RuntimeError):
-    """Raised by a TicketGateway when a ticket could not be created."""
-
-
-class WriteBackError(RuntimeError):
-    """Raised when the account list could not be updated (e.g. file locked)."""
+class TicketingError(RuntimeError):
+    """The ticketing system could not be reached or refused the request."""
 
 
 @runtime_checkable
-class AccountSource(Protocol):
+class DirectorySource(Protocol):
     def fetch_rows(self) -> list[SourceRow]:
-        """Return every row of the Account Maintenance list."""
-        ...
-
-
-@runtime_checkable
-class ResetRecorder(Protocol):
-    def record_resets(self, resets: list[ResetRecord], policy_days_default: int = 90) -> list[str]:
-        """Update Last Reset / Expiration Date / Description. Returns account names not found."""
         ...
 
 
 @runtime_checkable
 class TicketGateway(Protocol):
-    def submit(self, request: TicketRequest) -> TicketResult:
-        """Create the IAM request; raise TicketSubmissionError on failure."""
+    def find_open(self, correlation_ids: list[str]) -> dict[str, TicketRecord]:
+        """Open tickets keyed by correlation ID (closed tickets are not returned)."""
+        ...
+
+    def create(self, request: TicketRequest) -> TicketResult:
+        ...
+
+    def get(self, sys_ids: list[str]) -> dict[str, TicketRecord]:
+        """Current state of tickets by sys_id (used for dashboards)."""
         ...
 
 
 @runtime_checkable
-class TicketStatusReader(Protocol):
-    def fetch_states(self, sys_ids: list[str]) -> dict[str, TicketState]:
-        """Current state of the given RITMs, keyed by sys_id."""
-        ...
-
-
-@runtime_checkable
-class Notifier(Protocol):
-    def notify(self, report: RunReport) -> None:
+class Mailer(Protocol):
+    def send(self, notification: Notification) -> str:
+        """Deliver the message; return where it went."""
         ...

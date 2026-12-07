@@ -1,37 +1,23 @@
-"""Persistence: ticket log (idempotency + lifecycle), run history, activity events, notifications.
+"""Local history: tickets created, runs, activity events and notifications.
 
-All tables are prefixed 'pwexp_' and use their own metadata so they can be added to the host
-project's database (e.g. via an Alembic migration) without clashing.
+The ticketing system stays the source of truth for duplicates (correlation ID lookup);
+this store is the automation's own audit trail. Tables are prefixed 'pwexp_' so they can be
+added to the host project's database via a migration.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import json
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 
-from sqlalchemy import (
-    Boolean,
-    Date,
-    DateTime,
-    Engine,
-    Integer,
-    String,
-    Text,
-    create_engine,
-    inspect,
-    select,
-    text,
-    update,
-)
+from sqlalchemy import Boolean, Date, DateTime, Engine, String, Text, create_engine, inspect, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from .models import TicketRequest, TicketResult
-
-STATUS_SUBMITTED = "submitted"
-STATUS_FAILED = "failed"
+from .models import Notification, RunReport
 
 
 def _now() -> datetime:
@@ -42,113 +28,91 @@ class Base(DeclarativeBase):
     pass
 
 
-class TicketLogEntry(Base):
-    """One row per account per ticket attempt."""
-
-    __tablename__ = "pwexp_ticket_log"
-
+class TicketEntry(Base):
+    __tablename__ = "pwexp_tickets"
     id: Mapped[int] = mapped_column(primary_key=True)
-    account_key: Mapped[str] = mapped_column(String(300), index=True)
-    account_name: Mapped[str] = mapped_column(String(256))
-    domain: Mapped[str] = mapped_column(String(128), default="")
-    expiration_date: Mapped[date] = mapped_column(Date, index=True)
-    status: Mapped[str] = mapped_column(String(16))
-    ritm_number: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
-    ritm_sys_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    request_number: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    group_key: Mapped[str] = mapped_column(String(128))
-    short_description: Mapped[str] = mapped_column(String(256))
-    requested_for: Mapped[str] = mapped_column(String(128), default="")
-    due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
-    raised_on: Mapped[date | None] = mapped_column(Date, nullable=True)
-    closed_on: Mapped[date | None] = mapped_column(Date, nullable=True)
-    close_state: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    close_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
-    error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    run_date: Mapped[date] = mapped_column(Date, index=True)
+    account_name: Mapped[str] = mapped_column(String(256), index=True)
+    correlation_id: Mapped[str] = mapped_column(String(300), index=True)
+    status: Mapped[str] = mapped_column(String(16))          # created | failed
+    number: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    sys_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    priority: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    assignment_group: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    expiry_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    days_left: Mapped[int | None] = mapped_column(nullable=True)
+    flags: Mapped[str] = mapped_column(String(128), default="")
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
-class RunLog(Base):
+class RunEntry(Base):
     __tablename__ = "pwexp_runs"
-
     id: Mapped[int] = mapped_column(primary_key=True)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
-    as_of: Mapped[date] = mapped_column(Date)
+    run_date: Mapped[date] = mapped_column(Date)
     trigger: Mapped[str] = mapped_column(String(32))
     dry_run: Mapped[bool] = mapped_column(Boolean, default=False)
-    raised: Mapped[int] = mapped_column(Integer, default=0)
-    failed: Mapped[int] = mapped_column(Integer, default=0)
-    skipped: Mapped[int] = mapped_column(Integer, default=0)
-    closed: Mapped[int] = mapped_column(Integer, default=0)
     ok: Mapped[bool] = mapped_column(Boolean, default=True)
-    summary: Mapped[str] = mapped_column(Text, default="")
+    counts: Mapped[str] = mapped_column(Text, default="{}")   # outcome -> count (JSON)
+    warnings: Mapped[int] = mapped_column(default=0)
+    report_csv: Mapped[str | None] = mapped_column(Text, nullable=True)
+    report_html: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    @property
+    def count_map(self) -> dict[str, int]:
+        return json.loads(self.counts or "{}")
 
 
-class EventLog(Base):
+class EventEntry(Base):
     __tablename__ = "pwexp_events"
-
     id: Mapped[int] = mapped_column(primary_key=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
-    as_of: Mapped[date] = mapped_column(Date)
-    level: Mapped[str] = mapped_column(String(16))  # info | success | warning | error
+    run_date: Mapped[date] = mapped_column(Date)
+    level: Mapped[str] = mapped_column(String(16))   # info | success | warning | error
     kind: Mapped[str] = mapped_column(String(32))
     message: Mapped[str] = mapped_column(Text)
-    ritm_number: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 
-class NotificationLog(Base):
+class NotificationEntry(Base):
     __tablename__ = "pwexp_notifications"
-
     id: Mapped[int] = mapped_column(primary_key=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
-    as_of: Mapped[date] = mapped_column(Date)
-    recipients: Mapped[str] = mapped_column(Text)
+    run_date: Mapped[date] = mapped_column(Date)
+    recipient: Mapped[str] = mapped_column(String(256))
     subject: Mapped[str] = mapped_column(String(300))
     body: Mapped[str] = mapped_column(Text)
-    channel: Mapped[str] = mapped_column(String(32), default="email")
+    account_name: Mapped[str] = mapped_column(String(256))
+    ticket_number: Mapped[str] = mapped_column(String(32))
+    delivered_to: Mapped[str] = mapped_column(Text, default="")
 
 
 @dataclass
-class TicketSummary:
-    """One ServiceNow request as the automation sees it (aggregated over its accounts)."""
-
-    ritm_number: str
-    ritm_sys_id: str | None
-    request_number: str | None
-    short_description: str
-    requested_for: str
-    expiration_date: date
-    due_date: date | None
-    raised_on: date | None
-    closed_on: date | None
-    close_state: str | None
-    close_notes: str | None
-    accounts: list[tuple[str, str]] = field(default_factory=list)  # (account_name, domain)
-
-    @property
-    def is_open(self) -> bool:
-        return self.closed_on is None
-
-
-def _account_key(account_name: str, domain: str) -> str:
-    return f"{domain}\\{account_name}".casefold()
+class TicketView:
+    number: str
+    sys_id: str | None
+    account_name: str
+    correlation_id: str
+    priority: str | None
+    assignment_group: str | None
+    expiry_date: date | None
+    days_left: int | None
+    run_date: date
+    flags: list[str]
 
 
 def create_store_engine(database_url: str) -> Engine:
     url = make_url(database_url)
     if url.get_backend_name() == "sqlite":
         if url.database in (None, "", ":memory:"):
-            return create_engine(
-                database_url,
-                connect_args={"check_same_thread": False},
-                poolclass=StaticPool,
-            )
+            return create_engine(database_url, connect_args={"check_same_thread": False}, poolclass=StaticPool)
         Path(url.database).parent.mkdir(parents=True, exist_ok=True)
         return create_engine(database_url, connect_args={"check_same_thread": False})
     return create_engine(database_url)
 
 
-class TicketStore:
+class Store:
     def __init__(self, engine: Engine, *, create_schema: bool = True) -> None:
         self.engine = engine
         self._sessions = sessionmaker(engine, expire_on_commit=False)
@@ -156,9 +120,12 @@ class TicketStore:
             Base.metadata.create_all(engine)
             self._add_missing_columns()
 
+    @classmethod
+    def from_url(cls, database_url: str) -> Store:
+        return cls(create_store_engine(database_url))
+
     def _add_missing_columns(self) -> None:
-        """Lightweight upgrade for databases created by an earlier version (new columns are nullable).
-        In the host project, use an Alembic migration instead."""
+        """Lightweight upgrade for databases from an earlier version (use Alembic in the host project)."""
         inspector = inspect(self.engine)
         with self.engine.begin() as conn:
             for table in Base.metadata.sorted_tables:
@@ -168,142 +135,68 @@ class TicketStore:
                         col_type = column.type.compile(dialect=self.engine.dialect)
                         conn.execute(text(f'ALTER TABLE {table.name} ADD COLUMN "{column.name}" {col_type}'))
 
-    @classmethod
-    def from_url(cls, database_url: str) -> TicketStore:
-        return cls(create_store_engine(database_url))
-
     def reset_all(self) -> None:
-        """Delete all automation data (demo reset)."""
         Base.metadata.drop_all(self.engine)
         Base.metadata.create_all(self.engine)
 
-    # ----- ticket log -------------------------------------------------------------------------
+    # ---- writes ------------------------------------------------------------------------------
 
-    def find_ticket(self, account_name: str, domain: str, expiration_date: date) -> str | None:
-        """RITM already raised for this account's current expiry, if any."""
-        stmt = (
-            select(TicketLogEntry.ritm_number)
-            .where(
-                TicketLogEntry.account_key == _account_key(account_name, domain),
-                TicketLogEntry.expiration_date == expiration_date,
-                TicketLogEntry.status == STATUS_SUBMITTED,
-            )
-            .order_by(TicketLogEntry.id.desc())
-            .limit(1)
-        )
-        with self._sessions() as session:
-            return session.scalar(stmt)
+    def record_run(self, report: RunReport) -> None:
+        with self._sessions.begin() as s:
+            for r in report.results:
+                if r.outcome.value in ("ticket_created", "ticket_failed"):
+                    s.add(TicketEntry(
+                        run_date=report.run_date, account_name=r.account_name,
+                        correlation_id=r.correlation_id or "", status="created" if r.ticket_number else "failed",
+                        number=r.ticket_number, sys_id=r.sys_id, priority=r.priority,
+                        assignment_group=r.assignment_group, expiry_date=r.expiry_date, days_left=r.days_left,
+                        flags=",".join(f.value for f in r.flags), error=None if r.ticket_number else r.note,
+                    ))
+            for n in report.notifications:
+                s.add(NotificationEntry(
+                    run_date=report.run_date, recipient=n.to, subject=n.subject[:300], body=n.body,
+                    account_name=n.account_name, ticket_number=n.ticket_number, delivered_to=n.delivered_to,
+                ))
+            s.add(RunEntry(
+                run_date=report.run_date, trigger=report.trigger, dry_run=report.dry_run, ok=report.ok,
+                counts=json.dumps(dict(report.counts)), warnings=len(report.warnings),
+                report_csv=report.report_csv, report_html=report.report_html, error=report.error,
+            ))
 
-    def _entries(
-        self,
-        request: TicketRequest,
-        status: str,
-        result: TicketResult | None,
-        error: str | None,
-        raised_on: date | None,
-    ) -> list[TicketLogEntry]:
-        return [
-            TicketLogEntry(
-                account_key=_account_key(a.account_name, a.domain),
-                account_name=a.account_name,
-                domain=a.domain,
-                expiration_date=request.expiration_date,
-                status=status,
-                ritm_number=result.ritm_number if result else None,
-                ritm_sys_id=result.sys_id if result else None,
-                request_number=result.request_number if result else None,
-                group_key=request.group_key,
-                short_description=request.short_description[:256],
-                requested_for=request.requested_for,
-                due_date=request.due_date,
-                raised_on=raised_on,
-                error=error,
-            )
-            for a in request.accounts
-        ]
+    def add_event(self, run_date: date, level: str, kind: str, message: str) -> None:
+        with self._sessions.begin() as s:
+            s.add(EventEntry(run_date=run_date, level=level, kind=kind, message=message))
 
-    def record_success(self, request: TicketRequest, result: TicketResult, raised_on: date | None = None) -> None:
-        with self._sessions.begin() as session:
-            session.add_all(self._entries(request, STATUS_SUBMITTED, result, None, raised_on))
+    # ---- reads -------------------------------------------------------------------------------
 
-    def record_failure(self, request: TicketRequest, error: str, raised_on: date | None = None) -> None:
-        with self._sessions.begin() as session:
-            session.add_all(self._entries(request, STATUS_FAILED, None, error, raised_on))
+    def tickets(self, limit: int = 500) -> list[TicketView]:
+        stmt = (select(TicketEntry).where(TicketEntry.status == "created")
+                .order_by(TicketEntry.id.desc()).limit(limit))
+        with self._sessions() as s:
+            return [
+                TicketView(e.number or "", e.sys_id, e.account_name, e.correlation_id, e.priority,
+                           e.assignment_group, e.expiry_date, e.days_left, e.run_date,
+                           [f for f in e.flags.split(",") if f])
+                for e in s.scalars(stmt)
+            ]
 
-    def mark_closed(self, ritm_number: str, closed_on: date, state: str, notes: str | None) -> None:
-        with self._sessions.begin() as session:
-            session.execute(
-                update(TicketLogEntry)
-                .where(TicketLogEntry.ritm_number == ritm_number, TicketLogEntry.status == STATUS_SUBMITTED)
-                .values(closed_on=closed_on, close_state=state, close_notes=notes)
-            )
+    def failures(self, limit: int = 50) -> list[TicketEntry]:
+        stmt = select(TicketEntry).where(TicketEntry.status == "failed").order_by(TicketEntry.id.desc()).limit(limit)
+        with self._sessions() as s:
+            return list(s.scalars(stmt))
 
-    def tickets(self, *, open_only: bool = False, limit: int = 200) -> list[TicketSummary]:
-        stmt = (
-            select(TicketLogEntry)
-            .where(TicketLogEntry.status == STATUS_SUBMITTED)
-            .order_by(TicketLogEntry.id.desc())
-        )
-        if open_only:
-            stmt = stmt.where(TicketLogEntry.closed_on.is_(None))
-        summaries: dict[str, TicketSummary] = {}
-        with self._sessions() as session:
-            for e in session.scalars(stmt):
-                if e.ritm_number is None:
-                    continue
-                s = summaries.get(e.ritm_number)
-                if s is None:
-                    if len(summaries) >= limit:
-                        continue
-                    s = summaries[e.ritm_number] = TicketSummary(
-                        ritm_number=e.ritm_number,
-                        ritm_sys_id=e.ritm_sys_id,
-                        request_number=e.request_number,
-                        short_description=e.short_description,
-                        requested_for=e.requested_for,
-                        expiration_date=e.expiration_date,
-                        due_date=e.due_date,
-                        raised_on=e.raised_on,
-                        closed_on=e.closed_on,
-                        close_state=e.close_state,
-                        close_notes=e.close_notes,
-                    )
-                s.accounts.append((e.account_name, e.domain))
-        for s in summaries.values():
-            s.accounts.sort(key=lambda a: a[0].casefold())
-        return list(summaries.values())
+    def runs(self, limit: int = 30) -> list[RunEntry]:
+        with self._sessions() as s:
+            return list(s.scalars(select(RunEntry).order_by(RunEntry.id.desc()).limit(limit)))
 
-    def history(self, limit: int = 50) -> list[TicketLogEntry]:
-        stmt = select(TicketLogEntry).order_by(TicketLogEntry.id.desc()).limit(limit)
-        with self._sessions() as session:
-            return list(session.scalars(stmt))
+    def events(self, limit: int = 100) -> list[EventEntry]:
+        with self._sessions() as s:
+            return list(s.scalars(select(EventEntry).order_by(EventEntry.id.desc()).limit(limit)))
 
-    # ----- runs, events, notifications --------------------------------------------------------
+    def notifications(self, limit: int = 50) -> list[NotificationEntry]:
+        with self._sessions() as s:
+            return list(s.scalars(select(NotificationEntry).order_by(NotificationEntry.id.desc()).limit(limit)))
 
-    def add_run(self, **values) -> None:
-        with self._sessions.begin() as session:
-            session.add(RunLog(**values))
 
-    def runs(self, limit: int = 30) -> list[RunLog]:
-        with self._sessions() as session:
-            return list(session.scalars(select(RunLog).order_by(RunLog.id.desc()).limit(limit)))
-
-    def add_event(self, as_of: date, level: str, kind: str, message: str, ritm_number: str | None = None) -> None:
-        with self._sessions.begin() as session:
-            session.add(EventLog(as_of=as_of, level=level, kind=kind, message=message, ritm_number=ritm_number))
-
-    def events(self, limit: int = 100) -> list[EventLog]:
-        with self._sessions() as session:
-            return list(session.scalars(select(EventLog).order_by(EventLog.id.desc()).limit(limit)))
-
-    def add_notification(self, as_of: date, recipients: list[str], subject: str, body: str, channel: str = "email") -> None:
-        with self._sessions.begin() as session:
-            session.add(
-                NotificationLog(
-                    as_of=as_of, recipients=", ".join(recipients), subject=subject[:300], body=body, channel=channel
-                )
-            )
-
-    def notifications(self, limit: int = 50) -> list[NotificationLog]:
-        with self._sessions() as session:
-            return list(session.scalars(select(NotificationLog).order_by(NotificationLog.id.desc()).limit(limit)))
+def notification_from_entry(e: NotificationEntry) -> Notification:
+    return Notification(e.recipient, e.subject, e.body, e.account_name, e.ticket_number, e.delivered_to)

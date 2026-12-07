@@ -64,7 +64,7 @@ button:disabled { opacity: .55; cursor: default; }
 .banner { padding: 10px 14px; border-radius: 8px; margin-bottom: 14px; background: var(--bad-soft); color: var(--bad); font-weight: 550; }
 
 /* KPIs */
-.kpis { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px; }
+.kpis { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px; }
 .kpi { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; box-shadow: var(--shadow); min-width: 0; }
 .kpi .k-label { font-size: 12px; color: var(--muted); font-weight: 550; }
 .kpi .k-value { font-size: 28px; font-weight: 700; letter-spacing: -.02em; margin-top: 4px; font-variant-numeric: tabular-nums; }
@@ -158,7 +158,7 @@ tr.dim td { color: var(--muted); }
 .rules .profile { margin-bottom: 6px; }
 
 @media (max-width: 1100px) {
-  .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .pipeline { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .stage:nth-child(3n)::after { display: none; }
   .grid.two { grid-template-columns: minmax(0, 1fr); }
@@ -169,3 +169,17 @@ tr.dim td { color: var(--muted); }
   .stage::after { display: none; }
   .status { min-width: 0; }
 }
+
+/* realignment additions */
+.kpi.warn .k-value { color: var(--warn); }
+tr.expired td { background: var(--bad-soft); }
+tr.expired td:first-child { box-shadow: inset 3px 0 0 var(--bad); }
+.outlook .col.past span { background: var(--bad); }
+.warnings { margin: 0; padding-left: 18px; font-size: 12.5px; color: var(--warn); }
+.warnings li { margin: 3px 0; }
+.warnings li.empty { list-style: none; margin-left: -18px; color: var(--muted); }
+@media (max-width: 1400px) { .kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+td:last-child .badge { white-space: nowrap; }
+td.mono { word-break: break-all; }
+a.ticket-link { font-weight: 650; text-decoration: none; white-space: nowrap; }
+a.ticket-link:hover { text-decoration: underline; }

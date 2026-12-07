@@ -2,41 +2,38 @@
 
 const $ = (id) => document.getElementById(id);
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const parseDay = (iso) => { const [y, m, d] = iso.split("-").map(Number); return new Date(y, m - 1, d); };
-const short = (iso) => { if (!iso) return "–"; const d = parseDay(iso); return `${String(d.getDate()).padStart(2, "0")} ${MONTHS[d.getMonth()]}`; };
-const long = (iso) => { const d = parseDay(iso); return `${DAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`; };
-
-const STATUS = {
-  due_now: ["Due: ticket on next run", "b-warn"],
-  ticket_open: ["IAM ticket raised", "b-info"],
-  upcoming: ["Upcoming", "b-warn"],
-  healthy: ["Healthy", "b-ok"],
-  data_error: ["Data issue", "b-bad"],
-  stale: ["Stale row", "b-bad"],
-  inactive: ["Inactive", "b-grey"],
-  excluded: ["Excluded", "b-grey"],
-  other_team: ["Other team", "b-grey"],
-};
-const FILTERS = {
-  all: () => true,
-  action: (a) => ["due_now", "ticket_open", "upcoming"].includes(a.status),
-  healthy: (a) => a.status === "healthy",
-  ignored: (a) => ["inactive", "excluded", "other_team", "data_error", "stale"].includes(a.status),
-};
+const fmt = (iso) => iso ? new Date(iso + "T00:00:00").toLocaleDateString(undefined, { day: "2-digit", month: "short", year: "numeric" }) : "-";
+const short = (iso) => iso ? new Date(iso + "T00:00:00").toLocaleDateString(undefined, { day: "2-digit", month: "short" }) : "-";
 
 let state = null;
 let filter = "all";
-let lastEventId = 0;
+let seenEvents = new Set();
 let lastKpis = {};
 let busy = false;
 
+const STATUS = {
+  due: ["Ticket on next run", "b-warn"],
+  ticket_open: ["Ticket open", "b-info"],
+  reset_pending_resolve: ["Reset done: resolve ticket", "b-ok"],
+  upcoming: ["Upcoming", "b-grey"],
+  healthy: ["Healthy", "b-ok"],
+  disabled: ["Disabled: no ticket", "b-grey"],
+  never_expires: ["Never expires: audit", "b-grey"],
+  data_error: ["Data issue", "b-bad"],
+  outside_ou: ["Outside OU: ignored", "b-grey"],
+};
+const FILTERS = {
+  all: () => true,
+  window: (a) => a.status === "due" || a.status === "ticket_open" || a.status === "reset_pending_resolve",
+  healthy: (a) => a.status === "healthy" || a.status === "upcoming",
+  listed: (a) => ["disabled", "never_expires", "data_error", "outside_ou"].includes(a.status),
+};
+
 async function api(path, method = "GET") {
-  const res = await fetch(path, { method, headers: { Accept: "application/json" } });
+  const res = await fetch(path, { method });
   if (!res.ok) {
     let detail = res.statusText;
-    try { detail = (await res.json()).detail || detail; } catch { /* keep statusText */ }
+    try { detail = (await res.json()).detail || detail; } catch (_) { /* ignore */ }
     throw new Error(detail);
   }
   return res.json();
@@ -51,213 +48,230 @@ async function act(path) {
   finally { busy = false; document.querySelectorAll("button").forEach((b) => (b.disabled = false)); }
 }
 
-function showBanner(text) {
-  const el = $("banner");
-  el.hidden = !text;
-  el.textContent = text || "";
+function showBanner(msg) {
+  const b = $("banner");
+  b.hidden = !msg;
+  b.textContent = msg || "";
 }
 
-async function poll() {
-  try { render(await api("/api/state")); }
-  catch (e) { setStatus("error", "Service not reachable"); }
-  finally { setTimeout(poll, 1500); }
+function ticketLink(number) {
+  if (!number) return "";
+  if (!state.portal) return `<span class="mono">${esc(number)}</span>`;
+  return `<a class="mono ticket-link" href="/servicenow/ticket/${encodeURIComponent(number)}" target="iam-portal" title="Open in the IAM portal">${esc(number)} &#8599;</a>`;
 }
 
-function setStatus(kind, text) {
-  $("status").className = `status ${kind}`;
-  $("status-text").textContent = text;
+function priorityBadge(p) {
+  if (!p) return '<span class="muted">-</span>';
+  const cls = { P1: "b-bad", P2: "b-warn", P3: "b-info", P4: "b-grey" }[p] || "b-grey";
+  return `<span class="badge ${cls}">${esc(p)}</span>`;
 }
 
-function countdown() {
-  if (!state) return;
-  const demo = state.mode === "demo";
-  if (state.last_error) return setStatus("error", "Last run failed: see activity");
-  if (demo && !state.demo.playing) return setStatus("", "Automation paused");
-  if (!state.next_run) return setStatus("running", "Automation running");
-  const secs = Math.max(0, Math.round((new Date(state.next_run) - new Date()) / 1000));
-  if (demo) return setStatus("running", secs <= 0 ? "Running cycle…" : `Running · next day in ${secs}s`);
-  const when = new Date(state.next_run);
-  const sameDay = when.toDateString() === new Date().toDateString();
-  setStatus("running", `Running · next run ${sameDay ? "today" : when.toLocaleDateString(undefined, { weekday: "short" })} ${when.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`);
+function daysCell(a) {
+  if (a.days === null || a.days === undefined) return '<span class="muted">-</span>';
+  const t = state.config.threshold_days;
+  const pct = Math.max(4, Math.min(100, (a.days / state.config.max_password_age_days) * 100));
+  const cls = a.days < 0 ? "bad" : a.days <= 3 ? "bad" : a.days <= 7 ? "warn" : a.days <= t ? "info" : "";
+  return `<div class="days"><div class="bar ${cls}"><span style="width:${a.days < 0 ? 100 : pct}%"></span></div><span class="n">${a.days}</span></div>`;
 }
 
 function render(s) {
   state = s;
   const demo = s.mode === "demo";
-  showBanner(s.source_error ? `Account list could not be read: ${s.source_error}` : "");
-
-  $("mode-pill").textContent = demo ? "DEMO · SIMULATED CLOCK" : "LIVE";
-  $("mode-pill").className = demo ? "pill" : "pill live";
-  $("date-label").textContent = demo ? "Simulated date" : "Today";
-  $("today").textContent = long(s.today);
-  $("day-count").textContent = demo ? `Day ${s.demo.day} of the demo` : `Daily run at ${s.schedule}`;
+  $("mode-pill").textContent = demo ? "DEMO" : "LIVE";
+  $("mode-pill").classList.toggle("live", !demo);
+  $("date-label").textContent = demo ? "Simulated run date" : "Run date";
+  $("today").textContent = fmt(s.today);
+  $("day-count").textContent = demo ? `Day ${s.demo.day + 1}` : `daily at ${s.schedule}`;
   $("demo-controls").hidden = !demo;
   $("btn-reset").hidden = !demo;
-  if (demo) {
-    $("btn-play").textContent = s.demo.playing ? "Pause automation" : "Start automation";
-    document.querySelectorAll("[data-speed]").forEach((b) => b.classList.toggle("on", Number(b.dataset.speed) === s.demo.tick_seconds));
-    $("hint").textContent = `Demo: each tick is one day. The automation raises tickets ${s.config.lead_days} days before expiry; a simulated IAM engineer resets passwords ${s.demo.iam_turnaround_days} days after a ticket is raised; the automation then updates the list by itself. You can also close a ticket yourself in ServiceNow.`;
-  } else {
-    $("hint").textContent = "Live: runs at startup and every day at the scheduled time. Close tickets in ServiceNow; the next run updates the list automatically.";
-  }
-  countdown();
+  $("btn-play").textContent = demo && s.demo.playing ? "Pause" : "Start daily runs";
+  document.querySelectorAll("[data-speed]").forEach((b) => b.classList.toggle("on", demo && Number(b.dataset.speed) === s.demo.tick_seconds));
+
+  const status = $("status");
+  const running = demo ? s.demo.playing : true;
+  const err = s.last_error || s.source_error;
+  status.className = "status " + (err ? "error" : running ? "running" : "");
+  $("status-text").textContent = err ? "Attention: see banner"
+    : demo ? (s.demo.playing ? `Running: one day every ${s.demo.tick_seconds}s` : (s.demo.processed_today ? "Paused" : "Ready: no run yet today"))
+    : (s.next_run ? `Next run ${new Date(s.next_run).toLocaleString()}` : "Scheduled");
+  showBanner(err ? (s.source_error ? `Account export: ${s.source_error}` : `Last run: ${s.last_error}`) : "");
+  $("hint").textContent = demo
+    ? (s.demo.auto_iam
+        ? `Day 1 is ${fmt(s.demo.start)}. Automatic IAM resets and resolves tickets after ${s.demo.iam_turnaround_days} days.`
+        : `Day 1 is ${fmt(s.demo.start)}. You are IAM: click a ticket number to open it in the IAM portal, request the password reset and resolve it. Then run the next day.`)
+    : "Live: the job runs at startup and daily. Work the tickets in the IAM portal.";
+
+  const latest = s.runs[0];
+  $("latest-report").hidden = !latest || !latest.html;
+  if (latest && latest.html) $("latest-report").href = latest.html;
 
   renderKpis(s.kpis);
-  renderPipeline(s.pipeline);
-  renderAccounts(s.accounts);
+  renderPipeline(s.pipeline, latest);
+  renderAccounts();
   renderEvents(s.events);
-  renderTickets(s.tickets);
-  renderOutlook(s.timeline, s.today, s.config.lead_days);
-  renderNotifications(s.notifications, s.config.team);
+  renderTickets(s.tickets, s.config);
+  renderOutlook(s.timeline, s.today);
+  renderNotifications(s.notifications);
   renderRuns(s.runs);
+  renderWarnings(s.last_warnings);
   renderRules(s.config);
-  $("catalog").textContent = s.config.catalog_item;
 }
 
 function renderKpis(k) {
-  const cards = [
-    ["monitored", "Accounts monitored", k.monitored, `${k.excluded} other-team / excluded ignored`],
-    ["upcoming", "Due in the next 7 days", k.upcoming, "tickets go out automatically"],
-    ["open_tickets", "Open IAM tickets", k.open_tickets, `${k.tickets_raised} raised in total`],
-    ["passwords_reset", "Passwords reset", k.passwords_reset, `${k.completed_tickets} tickets completed by IAM`],
-    ["expired", "Expired accounts", k.expired, k.expired === 0 ? "no service outages" : "needs attention", k.expired === 0 ? "good" : ""],
-    ["minutes_saved", "Manual work avoided", fmtMinutes(k.minutes_saved), `est. ${k.minutes_per_ticket} min per ticket`],
+  const items = [
+    ["accounts", "Accounts in export", k.accounts, `${k.in_scope} in the service-account OU`],
+    ["in_window", "Expiring ≤ 14 days", k.in_window, k.expired ? `${k.expired} already expired` : "incl. expired"],
+    ["tickets_created", "Tickets created", k.tickets_created, `${k.runs} run(s) so far`],
+    ["open_tickets", "Open at IAM", k.open_tickets ?? "-", "in the IAM queue"],
+    ["duplicates_skipped", "Duplicates prevented", k.duplicates_skipped, "latest run (open ticket exists)"],
+    ["no_owner", "Flagged: no owner", k.no_owner, "routed to default group"],
+    ["excluded", "Excluded (listed)", k.excluded, "disabled / never expires"],
+    ["warnings", "Data warnings", k.warnings, "latest run, run continued"],
   ];
-  $("kpis").innerHTML = cards.map(([key, label, value, sub, cls]) => {
+  $("kpis").innerHTML = items.map(([key, label, value, sub]) => {
     const changed = lastKpis[key] !== undefined && lastKpis[key] !== value;
-    return `<div class="kpi ${cls || ""} ${changed ? "flash" : ""}"><div class="k-label">${esc(label)}</div><div class="k-value">${esc(value)}</div><div class="k-sub">${esc(sub)}</div></div>`;
+    const cls = key === "no_owner" && value ? "warn" : key === "duplicates_skipped" && value ? "good" : "";
+    return `<div class="kpi ${cls} ${changed ? "flash" : ""}"><div class="k-label">${label}</div><div class="k-value">${esc(value)}</div><div class="k-sub">${esc(sub)}</div></div>`;
   }).join("");
-  lastKpis = Object.fromEntries(cards.map(([key, , value]) => [key, value]));
+  lastKpis = { ...k };
 }
 
-function fmtMinutes(m) { return m >= 60 ? `${(m / 60).toFixed(m % 60 ? 1 : 0)} h` : `${m} min`; }
-
-function renderPipeline(p) {
+function renderPipeline(p, latest) {
   const stages = [
-    ["Read", p.listed, "SharePoint list", "all rows, every run"],
-    ["Filter", p.team, "Team accounts", "other teams never ticketed"],
-    ["Check", p.due, "In 5-day window", "expiry − 5 days, weekend-aware"],
-    ["Raise", p.raised, "IAM tickets raised", "grouped, fixed template"],
-    ["Track", p.completed, "Reset by IAM", "status polled in ServiceNow"],
-    ["Update", p.list_updated, "List updated", "Last Reset + next expiry"],
+    ["1", "Read export", p.read, "directory export (CSV)"],
+    ["2", "Validate & scope", p.valid, "service-account OU, data checks"],
+    ["3", "Within 14 days", p.in_window, "90-day policy, priority P1-P4"],
+    ["4", "Duplicate check", p.duplicates, "open ticket with same correlation ID"],
+    ["5", "Tickets created", p.created, "IAM-Operations / default group"],
+    ["6", "Owners notified", p.notified, "mock email with ticket number"],
   ];
-  $("pipeline").innerHTML = stages.map(([step, value, label, desc]) =>
-    `<li class="stage ${value > 0 ? "active" : ""}"><div class="s-step">${esc(step)}</div><div class="s-value">${esc(value)}</div><div class="s-label">${esc(label)}</div><div class="s-desc">${esc(desc)}</div></li>`
-  ).join("");
+  $("pipeline").innerHTML = stages.map(([n, label, v, desc]) =>
+    `<li class="stage ${v ? "active" : ""}"><div class="s-step">Step ${n}</div><div class="s-value">${esc(v)}</div><div class="s-label">${label}</div><div class="s-desc">${desc}</div></li>`).join("");
+  $("pipeline-note").textContent = latest ? `latest run: ${fmt(latest.day)} (${latest.trigger})` : "no run yet";
 }
 
-function daysCell(a) {
-  if (a.days === null || a.days === undefined) return `<td class="days-col"></td>`;
-  const pct = Math.max(3, Math.min(100, (a.days / 90) * 100));
-  const tone = a.days < 0 ? "bad" : a.status === "ticket_open" ? "info" : a.days <= 7 ? "warn" : "";
-  return `<td class="days-col"><div class="days"><div class="bar ${tone}"><span style="width:${pct}%"></span></div><span class="n">${a.days}</span></div></td>`;
-}
-
-function ownerCell(owners) {
-  const list = (owners || "").split(",").map((o) => o.trim()).filter(Boolean);
-  if (!list.length) return "–";
-  return esc(list[0]) + (list.length > 1 ? ` <span class="muted">+${list.length - 1}</span>` : "");
-}
-
-function renderAccounts(accounts) {
-  const rows = accounts.filter(FILTERS[filter]);
-  $("accounts").innerHTML = rows.length ? rows.map((a) => {
+function renderAccounts() {
+  const rows = state.accounts.filter(FILTERS[filter]);
+  $("accounts").innerHTML = rows.map((a) => {
     const [label, cls] = STATUS[a.status] || [a.status, "b-grey"];
-    const ignored = FILTERS.ignored(a);
-    const badge = a.ritm ? `${label} · ${a.ritm}` : label;
-    return `<tr class="${ignored ? "dim" : ""}">
-      <td class="mono">${esc(a.name)}${a.last_ticket && !ignored ? `<span class="small">last reset ${esc(a.last_ticket)}</span>` : ""}</td>
-      <td>${ignored ? "–" : esc((a.profile || "–").replace(/ Service Accounts$/, ""))}</td>
-      <td title="${esc(a.owners)}" class="nowrap">${ownerCell(a.owners)}</td>
-      <td>${a.expires ? short(a.expires) : "–"}</td>
-      ${daysCell(a)}
-      <td><span class="badge ${cls}">${esc(badge)}</span>${a.detail ? `<span class="small">${esc(a.detail)}</span>` : ""}</td>
+    const flags = (a.flags || []).map((f) => `<span class="badge ${f === "EXPIRED" ? "b-bad" : "b-warn"}">${esc(f.replace(/_/g, " ").toLowerCase())}</span>`).join(" ");
+    const dim = ["disabled", "never_expires", "outside_ou"].includes(a.status) ? "dim" : "";
+    const expired = a.days !== null && a.days !== undefined && a.days < 0 && (a.status === "due" || a.status === "ticket_open") ? "expired" : "";
+    const owner = a.owner ? `${esc(a.owner)}<span class="small">${esc(a.owner_email)}</span>` : (a.status === "data_error" || a.status === "outside_ou" ? "" : '<span class="badge b-warn">no owner</span>');
+    return `<tr class="${dim} ${expired}">
+      <td class="mono">${esc(a.name)}<span class="small">${esc(a.application || "")}</span></td>
+      <td>${owner}</td>
+      <td class="nowrap">${a.expires ? short(a.expires) : "-"}<span class="small">${a.last_set ? "last set " + short(a.last_set) : ""}</span>${a.window && a.status !== "disabled" ? `<span class="small">ticket from ${short(a.window)}</span>` : ""}</td>
+      <td>${daysCell(a)}</td>
+      <td>${priorityBadge(a.priority)}</td>
+      <td><span class="badge ${cls}">${label}</span> ${ticketLink(a.ticket)} ${flags}
+          <span class="small">${esc(a.group && a.status !== "healthy" && a.status !== "upcoming" ? a.group : a.detail || "")}</span></td>
     </tr>`;
-  }).join("") : `<tr><td colspan="6" class="empty">Nothing in this view.</td></tr>`;
+  }).join("") || '<tr><td colspan="6" class="empty">No accounts in this view</td></tr>';
 }
 
 function renderEvents(events) {
-  $("event-count").textContent = events.length ? `${events.length} most recent` : "";
-  const maxId = events.reduce((m, e) => Math.max(m, e.id), 0);
-  $("events").innerHTML = events.length ? events.map((e) =>
-    `<li class="${esc(e.level)} ${lastEventId && e.id > lastEventId ? "new" : ""}"><span class="ic"></span><div><div class="msg">${esc(e.message)}</div><div class="when">${short(e.day)} · ${esc(e.kind.replace(/_/g, " "))}</div></div></li>`
-  ).join("") : `<li class="empty">No activity yet. ${state.mode === "demo" ? "Press “Start automation”." : "The first run starts shortly."}</li>`;
-  lastEventId = maxId;
+  $("event-count").textContent = `${events.length} recent`;
+  $("events").innerHTML = events.map((e) => {
+    const isNew = seenEvents.size && !seenEvents.has(e.id);
+    return `<li class="${esc(e.level)} ${isNew ? "new" : ""}"><span class="ic"></span><div><div class="msg">${esc(e.message)}</div><div class="when">${fmt(e.day)}</div></div></li>`;
+  }).join("") || '<li class="empty">Nothing yet. Start the daily runs.</li>';
+  seenEvents = new Set(events.map((e) => e.id));
 }
 
-function renderTickets(tickets) {
-  $("tickets").innerHTML = tickets.length ? tickets.map((t) => {
-    const closed = !!t.closed;
-    const complete = (t.state || "").toLowerCase() === "closed complete";
-    const cls = !closed ? "b-info" : complete ? "b-ok" : "b-bad";
-    const urgent = t.title.startsWith("URGENT");
-    return `<tr>
-      <td class="mono">${esc(t.ritm)}<span class="small">${esc(t.request || "")}</span></td>
-      <td>${urgent ? `<span class="badge b-warn">Catch-up</span> ` : ""}${esc(t.title.replace(/^URGENT - /, ""))}<span class="small">for ${esc(t.requested_for)}</span></td>
-      <td title="${esc(t.accounts.join(", "))}">${t.accounts.length}</td>
-      <td>${short(t.raised)}</td>
-      <td>${short(t.due)}</td>
-      <td><span class="badge ${cls}">${esc(t.state)}</span>${closed ? `<span class="small">${short(t.closed)}</span>` : ""}</td>
+function renderTickets(tickets, cfg) {
+  $("category").textContent = cfg.category;
+  $("tickets").innerHTML = tickets.map((t) => {
+    const stateCls = t.active ? "b-info" : "b-ok";
+    const origin = t.seeded ? '<span class="small">existing (seed)</span>' : (state.created_on[t.number] ? `<span class="small">raised ${short(state.created_on[t.number])}</span>` : "");
+    return `<tr class="${t.active ? "" : "dim"}">
+      <td>${ticketLink(t.number)}${origin}</td>
+      <td>${esc(t.priority)}</td>
+      <td>${esc(t.short_description)}<span class="small">${esc(t.requested_for || "")}</span></td>
+      <td>${esc(t.group)}</td>
+      <td class="nowrap">${t.expiry ? short(t.expiry) : "-"}${t.new_expiry ? ` → <b>${short(t.new_expiry)}</b>` : ""}
+          <span class="small">${t.new_expiry ? `reset ${short(t.reset_on)} · next ticket ${short(t.next_ticket)}` : (t.window ? `ticket window from ${short(t.window)}` : "")}</span></td>
+      <td><span class="badge ${stateCls}">${esc(t.state)}</span></td>
     </tr>`;
-  }).join("") : `<tr><td colspan="6" class="empty">No tickets yet.</td></tr>`;
+  }).join("") || '<tr><td colspan="6" class="empty">No tickets</td></tr>';
 }
 
-function renderOutlook(timeline, todayIso, leadDays) {
-  const today = parseDay(todayIso);
+function renderOutlook(timeline, today) {
+  const start = new Date(today + "T00:00:00");
   const counts = Object.fromEntries(timeline);
-  const max = Math.max(1, ...timeline.map(([, n]) => n));
-  const cols = [];
-  for (let i = 0; i <= 45; i++) {
-    const d = new Date(today); d.setDate(d.getDate() + i);
-    const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-    const n = counts[iso] || 0;
-    cols.push(`<div class="col ${n === 0 ? "zero" : i <= leadDays ? "window" : ""}" title="${short(iso)}: ${n} account(s) expire"><span style="height:${(n / max) * 100}%"></span></div>`);
+  const days = [];
+  for (let i = -7; i <= 45; i++) {
+    const d = new Date(start); d.setDate(d.getDate() + i);
+    const iso = d.toISOString().slice(0, 10);
+    days.push([iso, counts[iso] || 0, i]);
   }
-  $("outlook").innerHTML = cols.join("");
-  let axis = $("outlook").nextElementSibling;
-  if (!axis || !axis.classList.contains("outlook-axis")) {
-    axis = document.createElement("div"); axis.className = "outlook-axis"; $("outlook").after(axis);
-  }
-  axis.innerHTML = `<span>today</span><span>amber = inside the ${leadDays}-day ticket window</span><span>+45 days</span>`;
+  const max = Math.max(1, ...days.map((d) => d[1]));
+  const t = state.config.threshold_days;
+  $("outlook").innerHTML = days.map(([iso, n, i]) =>
+    `<div class="col ${i <= t ? "window" : ""} ${i < 0 ? "past" : ""} ${n ? "" : "zero"}" title="${iso}: ${n} expiring"><span style="height:${(n / max) * 100}%"></span></div>`).join("");
+  $("outlook-axis").innerHTML = `<span>-7 d</span><span>today</span><span>+${t} d (window)</span><span>+45 d</span>`;
 }
 
-function renderNotifications(items, team) {
-  $("notif-to").textContent = `to ${team.join(", ")}`;
-  const open = new Set([...document.querySelectorAll("#notifications details[open]")].map((d) => d.dataset.id));
-  $("notifications").innerHTML = items.length ? items.map((n) =>
-    `<li><details data-id="${n.id}" ${open.has(String(n.id)) ? "open" : ""}><summary>${esc(n.subject)}<div class="meta">${short(n.day)} · email to ${esc(n.to)}</div></summary><pre>${esc(n.body)}</pre></details></li>`
-  ).join("") : `<li class="empty">No notifications yet.</li>`;
+function renderNotifications(list) {
+  $("notifications").innerHTML = list.map((n) =>
+    `<li><details><summary>${esc(n.subject)}</summary><div class="meta">to ${esc(n.to)} · ${fmt(n.day)}</div><pre>${esc(n.body)}</pre></details></li>`).join("")
+    || '<li class="empty">No notifications yet</li>';
 }
 
 function renderRuns(runs) {
-  $("runs").innerHTML = runs.length ? runs.map((r) => `<tr>
-    <td>${short(r.day)}</td><td>${esc(r.trigger)}</td><td>${r.raised}</td><td>${r.closed}</td><td>${r.failed}</td>
-    <td><span class="badge ${r.ok ? "b-ok" : "b-bad"}">${r.ok ? "OK" : "Failed"}</span></td></tr>`
-  ).join("") : `<tr><td colspan="6" class="empty">No runs yet.</td></tr>`;
+  $("runs").innerHTML = runs.map((r) => {
+    const c = r.counts || {};
+    const excluded = (c.excluded_disabled || 0) + (c.excluded_password_never_expires || 0);
+    return `<tr>
+      <td class="nowrap">${fmt(r.day)}</td><td>${esc(r.trigger)}</td>
+      <td>${c.ticket_created || 0}</td><td>${c.skipped_duplicate || 0}</td><td>${excluded}</td><td>${r.warnings}</td>
+      <td>${r.ok ? '<span class="badge b-ok">OK</span>' : `<span class="badge b-bad" title="${esc(r.error || "")}">Failed: retried next run</span>`}</td>
+      <td class="nowrap">${r.html ? `<a href="${r.html}" target="_blank" rel="noopener">HTML</a> · <a href="${r.csv}">CSV</a>` : "-"}</td>
+    </tr>`;
+  }).join("") || '<tr><td colspan="8" class="empty">No runs yet</td></tr>';
+}
+
+function renderWarnings(list) {
+  $("warnings").innerHTML = list.map((w) => `<li>${esc(w)}</li>`).join("") || '<li class="empty">None</li>';
 }
 
 function renderRules(c) {
-  $("rules").innerHTML = `
-    <dt>Team (owners)</dt><dd>${esc(c.team.join(", "))}</dd>
-    <dt>Ticket raised</dt><dd>${c.lead_days} days before expiry${c.skip_weekends ? ", moved to Friday if on a weekend" : ""}</dd>
-    <dt>Never ticketed</dt><dd class="mono">${esc(c.excluded_patterns.join(", ") || "–")} and any account not owned by the team</dd>
-    <dt>Catalog item</dt><dd>${esc(c.catalog_item)} → ${esc(c.assignment_group)}</dd>
-    <dt>Opened by</dt><dd>${esc(c.opened_by)}</dd>
-    <dt>Ticket types</dt><dd>${c.profiles.map((p) => `<div class="profile"><strong>${esc(p.name)}</strong><span class="small muted">${esc(p.timing)}</span></div>`).join("")}</dd>`;
+  const bands = c.priority_rules.map((r, i) => {
+    const lo = i === 0 ? null : c.priority_rules[i - 1].max_days_left + 1;
+    const text = lo === null ? (r.max_days_left < 0 ? "expired" : `≤ ${r.max_days_left} days`) : `${Math.max(lo, 0)}–${r.max_days_left} days`;
+    return `${r.priority}: ${text}`;
+  }).join(" · ");
+  const rows = [
+    ["Password policy", `${c.max_password_age_days} days max age`],
+    ["Ticket when", `≤ ${c.threshold_days} days left (expired included)`],
+    ["Priority", bands],
+    ["Scope", `<span class="mono">${esc(c.service_account_ou)}</span>`],
+    ["Excluded", "disabled, password never expires (listed in report)"],
+    ["Assignment group", `${esc(c.assignment_group)}; no owner → ${esc(c.default_group)} (flagged)`],
+    ["Category", esc(c.category)],
+    ["Short description", `<span class="mono">${esc(c.short_description)}</span>`],
+    ["Duplicate check", "correlation ID <span class=\"mono\">&lt;account_name&gt;_&lt;expiry_date&gt;</span> vs open tickets; closed tickets don't block"],
+    ["Source / endpoint", `<span class="mono">${esc(c.source)}</span> → <span class="mono">${esc(c.endpoint)}</span> (${esc(c.table)})`],
+  ];
+  $("rules").innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("");
 }
 
-$("btn-play").addEventListener("click", () => act(state && state.demo && state.demo.playing ? "/api/demo/pause" : "/api/demo/play"));
-$("btn-step").addEventListener("click", () => act("/api/demo/step"));
-$("btn-run").addEventListener("click", () => act("/api/run-now"));
-$("btn-reset").addEventListener("click", () => { if (confirm("Reset the demo? All demo tickets and history are cleared.")) act("/api/demo/reset"); });
-document.querySelectorAll("[data-speed]").forEach((b) => b.addEventListener("click", () => act(`/api/demo/speed?seconds=${b.dataset.speed}`)));
-$("filters").addEventListener("click", (e) => {
-  const b = e.target.closest("button[data-filter]");
-  if (!b) return;
+// ---- wiring -------------------------------------------------------------------------------------
+
+$("btn-play").onclick = () => act(state && state.demo && state.demo.playing ? "/api/demo/pause" : "/api/demo/play");
+$("btn-step").onclick = () => act("/api/demo/step");
+$("btn-run").onclick = () => act("/api/run-now");
+$("btn-reset").onclick = () => { if (confirm("Reset the demo to day 1?")) act("/api/demo/reset"); };
+document.querySelectorAll("[data-speed]").forEach((b) => (b.onclick = () => act(`/api/demo/speed?seconds=${b.dataset.speed}`)));
+document.querySelectorAll("#filters button").forEach((b) => (b.onclick = () => {
   filter = b.dataset.filter;
   document.querySelectorAll("#filters button").forEach((x) => x.classList.toggle("on", x === b));
-  if (state) renderAccounts(state.accounts);
-});
+  if (state) renderAccounts();
+}));
 
-setInterval(countdown, 500);
+async function poll() {
+  try { if (!busy) render(await api("/api/state")); }
+  catch (e) { $("status").className = "status error"; $("status-text").textContent = "Control center not reachable"; }
+}
 poll();
+setInterval(poll, 1500);

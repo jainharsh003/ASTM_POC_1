@@ -1,114 +1,115 @@
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 
-from password_expiry.models import SkipReason
-from password_expiry.rules import evaluate, group_due, match_profile, ticket_date_for
-from tests.conftest import make_account
+from password_expiry.models import Flag, Outcome, ServiceAccount, SourceRow
+from password_expiry.parsing import RowError, parse_iso_date, parse_record
+from password_expiry.rules import correlation_id, evaluate, in_service_account_ou, priority_for
 
-# Calendar reference: 2026-11-24 Tue, 11-27 Fri, 11-29 Sun, 12-01 Tue, 12-03 Thu
-
-
-@pytest.mark.parametrize(
-    "expiry, expected",
-    [
-        (date(2026, 11, 29), date(2026, 11, 24)),  # Sun - 5 = Tue
-        (date(2026, 12, 3), date(2026, 11, 27)),   # Thu - 5 = Sat -> Fri
-        (date(2026, 12, 4), date(2026, 11, 27)),   # Fri - 5 = Sun -> Fri
-        (date(2026, 12, 7), date(2026, 12, 2)),    # Mon - 5 = Wed
-    ],
-)
-def test_ticket_date_moves_off_weekends(expiry, expected):
-    assert ticket_date_for(expiry, 5) == expected
+RUN = date(2026, 12, 7)
+OU = "OU=ServiceAccounts,DC=corp,DC=example,DC=local"
 
 
-def test_ticket_date_without_weekend_shift():
-    assert ticket_date_for(date(2026, 12, 3), 5, skip_weekends=False) == date(2026, 11, 28)
+def account(days_left: int | None = 10, **kw) -> ServiceAccount:
+    last_set = None if days_left is None else RUN + timedelta(days=days_left) - timedelta(days=90)
+    base = dict(row_id="2", account_name="svc_test", domain="corp.example.local", ou=OU,
+                owner_name="Test Owner", owner_email="test.owner@example.com", password_last_set=last_set)
+    base.update(kw)
+    return ServiceAccount(**base)
 
 
-def test_ticket_date_skips_holidays_then_weekend():
-    # Fri 11-27 is a holiday -> Thu 11-26
-    assert ticket_date_for(date(2026, 12, 3), 5, holidays=[date(2026, 11, 27)]) == date(2026, 11, 26)
+@pytest.mark.parametrize("days,expected", [
+    (60, None), (15, None), (14, "P4"), (8, "P4"), (7, "P3"), (4, "P3"), (3, "P2"), (0, "P2"), (-1, "P1"), (-30, "P1"),
+])
+def test_priority_bands(config, days, expected):
+    result = evaluate(account(days), RUN, config)
+    assert result.priority == expected
+    assert result.days_left == days
+    assert result.outcome is (Outcome.OUTSIDE_WINDOW if expected is None else Outcome.PENDING)
 
 
-def test_due_on_ticket_date(config):
-    ev = evaluate(make_account(expiry=date(2026, 11, 29)), date(2026, 11, 24), config)
-    assert ev.due and not ev.catch_up and ev.days_to_expiry == 5
+def test_priority_for_uses_configured_rules(config):
+    assert priority_for(14, config.policy.priority_rules) == "P4"
+    assert priority_for(15, config.policy.priority_rules) is None
 
 
-def test_not_due_before_ticket_date(config):
-    ev = evaluate(make_account(expiry=date(2026, 11, 29)), date(2026, 11, 23), config)
-    assert ev.reason is SkipReason.NOT_DUE
+def test_expiry_and_correlation_id(config):
+    result = evaluate(account(14), RUN, config)
+    assert result.expiry_date == date(2026, 12, 21)
+    assert result.correlation_id == "svc_test_2026-12-21" == correlation_id("svc_test", date(2026, 12, 21))
 
 
-def test_catch_up_inside_window(config):
-    ev = evaluate(make_account(expiry=date(2026, 11, 26)), date(2026, 11, 24), config)
-    assert ev.due and ev.catch_up and ev.days_to_expiry == 2
+def test_expired_flag_and_no_owner_routing(config):
+    expired = evaluate(account(-2), RUN, config)
+    assert Flag.EXPIRED in expired.flags and expired.assignment_group == "IAM-Operations"
+    no_owner = evaluate(account(10, owner_name=None, owner_email=None), RUN, config)
+    assert Flag.NO_OWNER in no_owner.flags
+    assert no_owner.assignment_group == "IAM-ServiceAccounts-Unassigned"
 
 
-def test_other_team_is_skipped(config):
-    ev = evaluate(make_account(owners=["Morgan Lee"]), date(2026, 11, 24), config)
-    assert ev.reason is SkipReason.NOT_TEAM
+def test_exclusions_take_precedence(config):
+    assert evaluate(account(5, enabled=False), RUN, config).outcome is Outcome.EXCLUDED_DISABLED
+    never = evaluate(account(-500, password_never_expires=True), RUN, config)
+    assert never.outcome is Outcome.EXCLUDED_NEVER_EXPIRES and never.days_left is None
+    outside = evaluate(account(3, ou="OU=Workstations,DC=corp,DC=example,DC=local"), RUN, config)
+    assert outside.outcome is Outcome.IGNORED_OUTSIDE_OU
 
 
-def test_owner_matching_ignores_case_and_spaces(config):
-    ev = evaluate(make_account(owners=["  alex   RIVERA "]), date(2026, 11, 24), config)
-    assert ev.due
+def test_missing_date_is_data_error(config):
+    assert evaluate(account(None), RUN, config).outcome is Outcome.DATA_ERROR
 
 
-def test_excluded_pattern_wins_even_if_team_owns_it(config):
-    account = make_account("SQL_SVR_DCSTWSQL02", owners=["Alex Rivera"])
-    assert evaluate(account, date(2026, 11, 24), config).reason is SkipReason.EXCLUDED
+@pytest.mark.parametrize("ou,inside", [
+    (OU, True),
+    ("OU=Apps,OU=ServiceAccounts,DC=corp,DC=example,DC=local", True),
+    ("ou=serviceaccounts, dc=corp, dc=example, dc=local", True),
+    ("OU=Workstations,DC=corp,DC=example,DC=local", False),
+    ("OU=ServiceAccounts,DC=other,DC=example,DC=local", False),
+    ("", False),
+])
+def test_ou_scope(ou, inside):
+    assert in_service_account_ou(ou, OU) is inside
 
 
-def test_inactive_is_skipped(config):
-    ev = evaluate(make_account(status="Disabled"), date(2026, 11, 24), config)
-    assert ev.reason is SkipReason.INACTIVE
+def test_run_date_is_configurable(config):
+    a = account(14)
+    assert evaluate(a, RUN, config).priority == "P4"
+    assert evaluate(a, RUN + timedelta(days=11), config).priority == "P2"
 
 
-def test_recently_expired_still_raised(config):
-    ev = evaluate(make_account(expiry=date(2026, 11, 22)), date(2026, 11, 24), config)
-    assert ev.due and ev.days_to_expiry == -2
+# --- parsing ---------------------------------------------------------------------------------------
+
+def row(**values) -> SourceRow:
+    base = {"account_name": "svc_x", "domain": "corp.example.local", "ou": OU, "owner_name": "A B",
+            "owner_email": "a.b@example.com", "password_last_set": "2026-09-22",
+            "password_never_expires": "false", "enabled": "true"}
+    base.update(values)
+    return SourceRow("2", base)
 
 
-def test_long_expired_is_stale(config):
-    ev = evaluate(make_account(expiry=date(2026, 10, 1)), date(2026, 11, 24), config)
-    assert ev.reason is SkipReason.STALE
+def test_parse_valid_record():
+    acc = parse_record(row())
+    assert acc.password_last_set == date(2026, 9, 22) and acc.enabled and not acc.password_never_expires
 
 
-def test_expired_skipped_when_disabled(config):
-    config.ticket.raise_for_expired = False
-    ev = evaluate(make_account(expiry=date(2026, 11, 22)), date(2026, 11, 24), config)
-    assert ev.reason is SkipReason.EXPIRED
+@pytest.mark.parametrize("value", ["07/09/2026", "2026/09/22", "22-09-2026", "2026-13-01", "yesterday"])
+def test_invalid_dates_are_findings_not_crashes(value):
+    acc = parse_record(row(password_last_set=value))
+    assert acc.password_last_set is None and acc.date_issue
 
 
-def test_profile_by_pattern_keyword_and_default(config):
-    profiles, default = config.profiles, config.default_profile
-    assert match_profile(make_account("svc_kana_le01"), profiles, default).key == "kana"
-    assert match_profile(make_account("svc_chat", description="KANA L&E"), profiles, default).key == "kana"
-    assert match_profile(make_account("svc_other"), profiles, default).key == "general"
+def test_invalid_email_kept_as_finding():
+    acc = parse_record(row(owner_email="a.b(at)example.com"))
+    assert acc.owner_email is None and acc.invalid_owner_email == "a.b(at)example.com" and acc.has_owner
 
 
-def test_grouping_by_expiry_and_profile(config):
-    as_of = date(2026, 11, 24)
-    accounts = [make_account(f"svc_kana_le{i:02d}") for i in range(10, 0, -1)]
-    accounts += [
-        make_account("svc_other01"),                                # same date, other profile
-        make_account("svc_kana_le99", expiry=date(2026, 11, 26)),  # other date
-        make_account("svc_kana_le01"),                              # duplicate row
-    ]
-    groups = group_due(evaluate(a, as_of, config) for a in accounts)
-
-    assert [(g.expiration_date, g.profile.key, len(g.accounts)) for g in groups] == [
-        (date(2026, 11, 26), "kana", 1),
-        (date(2026, 11, 29), "general", 1),
-        (date(2026, 11, 29), "kana", 10),
-    ]
-    assert groups[2].accounts[0].account_name == "svc_kana_le01"  # sorted
-    assert groups[0].catch_up and not groups[2].catch_up
+def test_bad_boolean_and_missing_name_raise_row_error():
+    with pytest.raises(RowError):
+        parse_record(row(enabled="maybe"))
+    with pytest.raises(RowError):
+        parse_record(row(account_name=" "))
 
 
-def test_group_excludes_not_due(config):
-    as_of = date(2026, 11, 24)
-    evs = [evaluate(make_account(owners=["Morgan Lee"]), as_of, config)]
-    assert group_due(evs) == []
+def test_parse_iso_date():
+    assert parse_iso_date("2026-12-07") == date(2026, 12, 7)
+    assert parse_iso_date("") is None

@@ -1,9 +1,10 @@
-"""Domain models shared across the package."""
+"""Domain models."""
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from enum import StrEnum
 from typing import Any
 
@@ -12,132 +13,137 @@ from pydantic import BaseModel, Field
 
 @dataclass(frozen=True)
 class SourceRow:
-    """One raw row from the account list, before parsing."""
+    """One raw record from the directory source, before validation."""
 
     row_id: str
     values: dict[str, Any]
 
 
-class Account(BaseModel):
+class ServiceAccount(BaseModel):
     row_id: str
     account_name: str
     domain: str = ""
-    status: str = ""
-    last_reset: date | None = None
-    policy_days: int | None = None
-    expiration_date: date
-    owners: list[str] = Field(default_factory=list)
+    ou: str = ""
     description: str = ""
-    application: str | None = None
-    poc: str | None = None
-    last_ticket: str | None = None
-    doc_link: str | None = None
+    application: str = ""
+    server: str = ""
+    owner_name: str | None = None
+    owner_email: str | None = None          # None when missing or invalid
+    password_last_set: date | None = None   # None when missing or invalid
+    password_never_expires: bool = False
+    enabled: bool = True
+    # data-quality findings made while parsing
+    date_issue: str | None = None
+    invalid_owner_email: str | None = None
 
     @property
-    def key(self) -> str:
-        """Case-insensitive identity of the account (domain + name)."""
-        return f"{self.domain}\\{self.account_name}".casefold()
+    def has_owner(self) -> bool:
+        return bool(self.owner_name or self.owner_email)
 
 
-class TicketAccount(BaseModel):
+class Outcome(StrEnum):
+    TICKET_CREATED = "ticket_created"
+    WOULD_CREATE = "would_create_ticket"        # dry run
+    TICKET_FAILED = "ticket_failed"
+    DUPLICATE_OPEN_TICKET = "skipped_duplicate"
+    OUTSIDE_WINDOW = "no_ticket_outside_window"
+    EXCLUDED_DISABLED = "excluded_disabled"
+    EXCLUDED_NEVER_EXPIRES = "excluded_password_never_expires"
+    IGNORED_OUTSIDE_OU = "ignored_outside_ou"
+    DATA_ERROR = "data_error"
+    PENDING = "pending"                         # internal: in window, not yet processed
+
+
+class Flag(StrEnum):
+    EXPIRED = "EXPIRED"
+    NO_OWNER = "NO_OWNER"
+    INVALID_OWNER_EMAIL = "INVALID_OWNER_EMAIL"
+
+
+@dataclass
+class AccountResult:
+    row_id: str
     account_name: str
-    domain: str = ""
-    email: str | None = None
-    last_ticket: str | None = None  # previous reset RITM from the list's Description
+    outcome: Outcome
+    account: ServiceAccount | None = None
+    expiry_date: date | None = None
+    days_left: int | None = None
+    priority: str | None = None
+    assignment_group: str | None = None
+    correlation_id: str | None = None
+    ticket_number: str | None = None
+    sys_id: str | None = None
+    flags: list[Flag] = field(default_factory=list)
+    note: str = ""
 
 
 class TicketRequest(BaseModel):
-    group_key: str
-    profile_key: str
-    expiration_date: date
-    due_date: date  # RITM due date: IAM must finish before the password expires
-    ticket_date: date
-    days_to_expiry: int
-    catch_up: bool
-    catalog_item_name: str
-    assignment_group: str
-    opened_by: str
-    requested_for: str
-    location: str
-    client_lob: str
-    timing_note: str
+    correlation_id: str
+    account_name: str
+    priority: str
     short_description: str
     description: str
-    accounts: list[TicketAccount]
+    category: str
+    assignment_group: str
+    requested_for: str | None = None
+    requested_for_email: str | None = None
+    expiry_date: date
+    days_left: int
+    # structured account details (shown as separate fields in the IAM portal)
+    domain: str = ""
+    ou: str = ""
+    application: str = ""
+    server: str = ""
+    account_description: str = ""
+    password_last_set: date | None = None
+    window_start: date | None = None        # expiry - threshold: the day the ticket is due
 
 
 class TicketResult(BaseModel):
-    ritm_number: str
-    request_number: str | None = None
+    number: str
     sys_id: str | None = None
 
 
-class TicketState(BaseModel):
-    """Current state of a RITM in ServiceNow."""
+class TicketRecord(BaseModel):
+    """An existing ticket as returned by the ticketing system."""
 
-    sys_id: str
     number: str
-    state: str
-    close_notes: str | None = None
-
-    @property
-    def is_closed(self) -> bool:
-        return self.state.casefold().startswith("closed")
-
-    @property
-    def is_complete(self) -> bool:
-        return self.state.casefold() == "closed complete"
+    sys_id: str | None = None
+    correlation_id: str | None = None
+    state: str = ""
+    active: bool = True
 
 
-@dataclass(frozen=True)
-class ResetRecord:
-    """Write-back to the account list after IAM has reset a password."""
-
+@dataclass
+class Notification:
+    to: str
+    subject: str
+    body: str
     account_name: str
-    domain: str
-    reset_on: date
-    ritm_number: str
-
-
-class SkipReason(StrEnum):
-    PARSE_ERROR = "parse_error"
-    INACTIVE = "inactive"
-    EXCLUDED = "excluded"
-    NOT_TEAM = "not_team_account"
-    NOT_DUE = "not_due_yet"
-    STALE = "expired_too_long_ago"
-    EXPIRED = "already_expired"
-    ALREADY_TICKETED = "already_ticketed"
-
-
-@dataclass
-class SkippedAccount:
-    account_name: str
-    reason: SkipReason
-    detail: str = ""
-
-
-@dataclass
-class SubmittedTicket:
-    request: TicketRequest
-    result: TicketResult
-
-
-@dataclass
-class FailedTicket:
-    request: TicketRequest
-    error: str
+    ticket_number: str
+    delivered_to: str = ""      # mailbox file path or "smtp://host:port"
 
 
 @dataclass
 class RunReport:
-    as_of: date
+    run_date: date
     dry_run: bool
-    submitted: list[SubmittedTicket] = field(default_factory=list)
-    previews: list[TicketRequest] = field(default_factory=list)
-    failed: list[FailedTicket] = field(default_factory=list)
-    skipped: list[SkippedAccount] = field(default_factory=list)
+    trigger: str
+    started_at: datetime
+    results: list[AccountResult] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    notifications: list[Notification] = field(default_factory=list)
+    report_csv: str | None = None
+    report_html: str | None = None
+    error: str | None = None
+
+    @property
+    def counts(self) -> Counter:
+        return Counter(r.outcome.value for r in self.results)
 
     @property
     def ok(self) -> bool:
-        return not self.failed
+        return self.error is None and not any(r.outcome is Outcome.TICKET_FAILED for r in self.results)
+
+    def by_outcome(self, outcome: Outcome) -> list[AccountResult]:
+        return [r for r in self.results if r.outcome is outcome]

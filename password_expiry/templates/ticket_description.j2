@@ -1,19 +1,18 @@
-{% if days_to_expiry < 0 %}
-URGENT: these accounts EXPIRED on {{ expiry_display }}. Please reset as soon as possible.
-
-{% elif catch_up %}
-URGENT: these accounts expire in {{ days_to_expiry }} day(s). This request was raised later than the usual {{ lead_days }}-day notice.
+{% if days_left < 0 %}
+ALREADY EXPIRED: the password expired {{ -days_left }} day(s) ago. Please reset as soon as possible.
 
 {% endif %}
-Please update the password for the following service accounts as they will be expiring on {{ expiry_display }}:
+Account:            {{ a.account_name }}
+Domain:             {{ a.domain or "-" }}
+Application:        {{ a.application or "-" }}
+Server:             {{ a.server or "-" }}
+Password last set:  {{ last_set }}
+Expiry date:        {{ expiry }}  (password last set + {{ max_age }} days)
+Ticket window:      from {{ window_start }}  ({{ threshold }} days before expiry)
+Days left:          {{ days_left }}
+Priority:           {{ priority }}
+Owner:              {% if a.owner_name or a.owner_email %}{{ a.owner_name or "-" }}{% if a.owner_email %} <{{ a.owner_email }}>{% endif %}{% else %}No owner recorded: routed to {{ group }}{% endif %}
 
-{% for account in accounts %}
-{{ loop.index }}. {{ account.account_name }}{% if account.email %} ({{ account.email }}){% endif %}
+Correlation ID:     {{ correlation_id }}
 
-{% endfor %}
-
-{{ timing_note }}
-{% if previous_tickets %}
-
-Previous reset request(s): {{ previous_tickets | join(", ") }}
-{% endif %}
+{{ footer }}

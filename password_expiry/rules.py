@@ -1,158 +1,87 @@
-"""Business rules. Pure functions: no I/O, no system clock, so they are easy to test and review."""
+"""Business rules (brief section 3.1). Pure functions: no I/O, no system clock."""
 
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
 from datetime import date, timedelta
-from fnmatch import fnmatchcase
 
-from .config import AppConfig, AppProfile
-from .models import Account, SkipReason
-
-
-def _norm(text: str) -> str:
-    return " ".join(text.split()).casefold()
+from .config import AppConfig, PriorityRule
+from .models import AccountResult, Flag, Outcome, ServiceAccount
 
 
-def _matches_any(name: str, patterns: Iterable[str]) -> bool:
-    return any(fnmatchcase(name.casefold(), p.casefold()) for p in patterns)
+def expiry_date(password_last_set: date, max_age_days: int) -> date:
+    return password_last_set + timedelta(days=max_age_days)
 
 
-def is_active(account: Account, active_statuses: Iterable[str]) -> bool:
-    return _norm(account.status) in {_norm(s) for s in active_statuses}
+def days_left(expiry: date, run_date: date) -> int:
+    return (expiry - run_date).days
 
 
-def is_excluded(account: Account, patterns: Iterable[str]) -> bool:
-    return _matches_any(account.account_name, patterns)
+def priority_for(days: int, rules: Iterable[PriorityRule]) -> str | None:
+    """First rule whose max_days_left >= days. None = outside every band."""
+    for rule in rules:
+        if days <= rule.max_days_left:
+            return rule.priority
+    return None
 
 
-def is_team_account(account: Account, members: Iterable[str]) -> bool:
-    team = {_norm(m) for m in members}
-    return any(_norm(owner) in team for owner in account.owners)
+def _ou_parts(ou: str) -> list[str]:
+    return [p.strip().casefold() for p in ou.split(",") if p.strip()]
 
 
-def ticket_date_for(
-    expiry: date,
-    lead_days: int,
-    *,
-    skip_weekends: bool = True,
-    holidays: Iterable[date] = (),
-) -> date:
-    """Day the ticket should be raised: expiry - lead_days, moved back off weekends/holidays."""
-    holiday_set = set(holidays)
-    day = expiry - timedelta(days=lead_days)
-    while (skip_weekends and day.weekday() >= 5) or day in holiday_set:
-        day -= timedelta(days=1)
-    return day
+def in_service_account_ou(ou: str, base_ou: str) -> bool:
+    """True if `ou` is the service-account OU or a child of it."""
+    parts, base = _ou_parts(ou), _ou_parts(base_ou)
+    return bool(parts) and len(parts) >= len(base) and parts[-len(base):] == base
 
 
-def match_profile(account: Account, profiles: Iterable[AppProfile], default: AppProfile) -> AppProfile:
-    haystack = f"{account.application or ''} {account.description}".casefold()
-    for profile in profiles:
-        if _matches_any(account.account_name, profile.match.account_patterns):
-            return profile
-        if any(k.casefold() in haystack for k in profile.match.description_keywords):
-            return profile
-    return default
+def correlation_id(account_name: str, expiry: date) -> str:
+    return f"{account_name}_{expiry.isoformat()}"
 
 
-@dataclass(frozen=True)
-class Evaluation:
-    account: Account
-    profile: AppProfile
-    ticket_date: date
-    days_to_expiry: int
-    catch_up: bool
-    reason: SkipReason | None = None
-    detail: str = ""
+def evaluate(account: ServiceAccount, run_date: date, config: AppConfig) -> AccountResult:
+    """Decide what to do with one account. In-window accounts come back as PENDING:
+    the duplicate check and ticket creation happen in the job."""
+    policy, ticketing = config.policy, config.ticketing
+    result = AccountResult(row_id=account.row_id, account_name=account.account_name,
+                           outcome=Outcome.PENDING, account=account)
 
-    @property
-    def due(self) -> bool:
-        return self.reason is None
+    if not in_service_account_ou(account.ou, policy.service_account_ou):
+        result.outcome = Outcome.IGNORED_OUTSIDE_OU
+        result.note = f"OU '{account.ou or '(blank)'}' is outside {policy.service_account_ou}"
+        return result
+    if account.password_last_set is not None and not account.password_never_expires:
+        # shown in the report for disabled accounts too
+        expiry = expiry_date(account.password_last_set, policy.max_password_age_days)
+        result.expiry_date, result.days_left = expiry, days_left(expiry, run_date)
+        result.correlation_id = correlation_id(account.account_name, expiry)
+    if not account.enabled:
+        result.outcome = Outcome.EXCLUDED_DISABLED
+        result.note = "account is disabled: no ticket"
+        return result
+    if account.password_never_expires:
+        result.outcome = Outcome.EXCLUDED_NEVER_EXPIRES
+        result.note = "password never expires: no ticket, listed for audit"
+        return result
+    if account.password_last_set is None or result.days_left is None:
+        result.outcome = Outcome.DATA_ERROR
+        result.note = account.date_issue or "missing password_last_set"
+        return result
 
+    left = result.days_left
 
-def evaluate(account: Account, as_of: date, config: AppConfig) -> Evaluation:
-    """Decide whether an account needs a ticket today, and why not if it doesn't."""
-    ticket_cfg = config.ticket
-    profile = match_profile(account, config.profiles, config.default_profile)
-    ticket_day = ticket_date_for(
-        account.expiration_date,
-        ticket_cfg.lead_days,
-        skip_weekends=ticket_cfg.skip_weekends,
-        holidays=ticket_cfg.holidays,
-    )
-    days_to_expiry = (account.expiration_date - as_of).days
+    if left > policy.threshold_days:
+        result.outcome = Outcome.OUTSIDE_WINDOW
+        return result
 
-    def result(reason: SkipReason | None = None, detail: str = "") -> Evaluation:
-        return Evaluation(
-            account=account,
-            profile=profile,
-            ticket_date=ticket_day,
-            days_to_expiry=days_to_expiry,
-            catch_up=as_of > ticket_day,
-            reason=reason,
-            detail=detail,
-        )
-
-    if not is_active(account, config.eligibility.active_statuses):
-        return result(SkipReason.INACTIVE, f"status is '{account.status or 'blank'}'")
-    if is_excluded(account, config.eligibility.exclude_account_patterns):
-        return result(SkipReason.EXCLUDED, "matches an excluded account pattern")
-    if not is_team_account(account, config.team.members):
-        owners = ", ".join(account.owners) or "none"
-        return result(SkipReason.NOT_TEAM, f"owners: {owners}")
-    if days_to_expiry < 0:
-        if not ticket_cfg.raise_for_expired:
-            return result(SkipReason.EXPIRED, f"expired {-days_to_expiry} day(s) ago")
-        if -days_to_expiry > ticket_cfg.max_overdue_days:
-            return result(SkipReason.STALE, f"expired {-days_to_expiry} day(s) ago; list data looks stale")
-    if as_of < ticket_day:
-        return result(SkipReason.NOT_DUE, f"ticket due on {ticket_day.isoformat()}")
-    return result()
-
-
-@dataclass
-class TicketGroup:
-    expiration_date: date
-    profile: AppProfile
-    evaluations: list[Evaluation]
-
-    @property
-    def key(self) -> str:
-        return f"{self.expiration_date.isoformat()}:{self.profile.key}"
-
-    @property
-    def accounts(self) -> list[Account]:
-        return [e.account for e in self.evaluations]
-
-    @property
-    def ticket_date(self) -> date:
-        return min(e.ticket_date for e in self.evaluations)
-
-    @property
-    def catch_up(self) -> bool:
-        return any(e.catch_up for e in self.evaluations)
-
-    @property
-    def days_to_expiry(self) -> int:
-        return min(e.days_to_expiry for e in self.evaluations)
-
-
-def group_due(evaluations: Iterable[Evaluation]) -> list[TicketGroup]:
-    """One ticket per (expiry date, application profile). Duplicate rows are collapsed."""
-    groups: dict[tuple[date, str], TicketGroup] = {}
-    seen: set[str] = set()
-    for ev in evaluations:
-        if not ev.due or ev.account.key in seen:
-            continue
-        seen.add(ev.account.key)
-        group_key = (ev.account.expiration_date, ev.profile.key)
-        if group_key not in groups:
-            groups[group_key] = TicketGroup(ev.account.expiration_date, ev.profile, [])
-        groups[group_key].evaluations.append(ev)
-
-    ordered = sorted(groups.values(), key=lambda g: (g.expiration_date, g.profile.key))
-    for group in ordered:
-        group.evaluations.sort(key=lambda e: e.account.account_name.casefold())
-    return ordered
+    result.priority = priority_for(left, policy.priority_rules)
+    if left < 0:
+        result.flags.append(Flag.EXPIRED)
+    if not account.has_owner:
+        result.flags.append(Flag.NO_OWNER)
+        result.assignment_group = ticketing.default_group
+    else:
+        result.assignment_group = ticketing.assignment_group
+    if account.invalid_owner_email:
+        result.flags.append(Flag.INVALID_OWNER_EMAIL)
+    return result

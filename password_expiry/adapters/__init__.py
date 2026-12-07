@@ -1,4 +1,4 @@
-from .excel_source import ExcelAccountSource
-from .servicenow import ServiceNowCatalogGateway
+from .directory_file import FileDirectorySource
+from .itsm import TableApiGateway
 
-__all__ = ["ExcelAccountSource", "ServiceNowCatalogGateway"]
+__all__ = ["FileDirectorySource", "TableApiGateway"]
